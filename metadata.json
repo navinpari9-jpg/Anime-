@@ -1,0 +1,6 @@
+{
+  "name": "ANIMEVERSE",
+  "description": "Enter the anime world — discover legendary stories, explore iconic characters, manage your personal watchlist, connect with fans, and consult ANIME AI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

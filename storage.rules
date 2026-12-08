@@ -1,0 +1,45 @@
+rules_version = '2';
+
+// Firebase Storage Security Rules for ANIMEVERSE Authorized Episode Media
+// Deploy with: firebase deploy --only storage
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.admin == true ||
+        request.auth.token.role == 'admin' ||
+        request.auth.token.email == 'navinpari9@gmail.com'
+      );
+    }
+
+    function isAllowedVideoUpload(fileName) {
+      return request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size <= 250 * 1024 * 1024 &&
+        fileName.matches('^[1-9][0-9]*\\.(mp4|webm)$') &&
+        request.resource.contentType in ['video/mp4', 'video/webm'];
+    }
+
+    // Canonical organized episode folder structure:
+    // /anime/{animeId}/seasons/{seasonNumber}/episodes/{episodeNumber}.{mp4|webm}
+    // Private by default: only admins can upload/delete directly;
+    // authenticated playback is issued through short-lived server-verified playback access.
+    match /anime/{animeId}/seasons/{seasonNumber}/episodes/{fileName} {
+      allow read: if isAdmin();
+      allow create, update: if isAdmin() &&
+        animeId.matches('^[1-9][0-9]{0,7}$') &&
+        seasonNumber.matches('^[1-9][0-9]{0,3}$') &&
+        isAllowedVideoUpload(fileName);
+      allow delete: if isAdmin();
+    }
+
+    // Deny all other paths by default
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

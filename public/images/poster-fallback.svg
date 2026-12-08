@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600" width="400" height="600" role="img" aria-label="AnimeVerse Poster Unavailable">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1d090b" />
+      <stop offset="48%" stop-color="#111113" />
+      <stop offset="100%" stop-color="#080808" />
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="38%" r="46%">
+      <stop offset="0%" stop-color="#E50914" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#E50914" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+  <rect width="400" height="600" fill="url(#bg)" />
+  <rect width="400" height="600" fill="url(#glow)" />
+  <rect x="16" y="16" width="368" height="568" rx="8" fill="none" stroke="#252525" stroke-width="2" />
+  <line x1="40" y1="74" x2="120" y2="74" stroke="#E50914" stroke-width="3" />
+  <text x="40" y="58" fill="#E50914" font-family="monospace" font-size="14" font-weight="700" letter-spacing="3">ANIMEVERSE</text>
+  <g transform="translate(200 250)" opacity="0.85">
+    <circle cx="0" cy="0" r="54" fill="#141416" stroke="#2f2f35" stroke-width="2" />
+    <polygon points="-14,-20 26,0 -14,20" fill="#E50914" />
+  </g>
+  <text x="200" y="346" text-anchor="middle" fill="#D4D4D8" font-family="sans-serif" font-size="16" font-weight="600" letter-spacing="2">POSTER UNAVAILABLE</text>
+  <text x="200" y="372" text-anchor="middle" fill="#71717A" font-family="monospace" font-size="12" letter-spacing="1.5">JIKAN ARCHIVE</text>
+</svg>
