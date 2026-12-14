@@ -65,11 +65,15 @@ export const EPISODE_STORAGE_ROOT =
     : path.resolve(process.cwd(), 'uploads');
 const EPISODE_TEMP_DIR = path.resolve(EPISODE_STORAGE_ROOT, '_tmp');
 
-if (!fs.existsSync(EPISODE_STORAGE_ROOT)) {
-  fs.mkdirSync(EPISODE_STORAGE_ROOT, { recursive: true });
-}
-if (!fs.existsSync(EPISODE_TEMP_DIR)) {
-  fs.mkdirSync(EPISODE_TEMP_DIR, { recursive: true });
+try {
+  if (!fs.existsSync(EPISODE_STORAGE_ROOT)) {
+    fs.mkdirSync(EPISODE_STORAGE_ROOT, { recursive: true });
+  }
+  if (!fs.existsSync(EPISODE_TEMP_DIR)) {
+    fs.mkdirSync(EPISODE_TEMP_DIR, { recursive: true });
+  }
+} catch {
+  // Non-fatal on read-only serverless filesystems when uploads are handled externally
 }
 
 const MAX_EPISODE_UPLOAD_BYTES = 250 * 1024 * 1024; // 250 MB

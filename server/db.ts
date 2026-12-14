@@ -1,23 +1,219 @@
-import Database from 'better-sqlite3';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 
-const dataDir =
-  process.env.VERCEL === '1'
+export interface RunResult {
+  changes: number;
+  lastInsertRowid: number;
+}
+
+export interface PreparedStatementLike {
+  get: (...params: unknown[]) => unknown;
+  all: (...params: unknown[]) => unknown[];
+  run: (...params: unknown[]) => RunResult;
+}
+
+export interface SqliteDatabaseLike {
+  exec: (sql: string) => void;
+  pragma: (statement: string) => void;
+  prepare: (sql: string) => PreparedStatementLike;
+  transaction: <T extends (...args: never[]) => unknown>(fn: T) => T;
+}
+
+const isVercel = process.env.VERCEL === '1';
+
+function resolveDatabasePath(): string {
+  const dataDir = isVercel
     ? path.join('/tmp', 'animeverse-data')
     : path.resolve(process.cwd(), 'data');
 
-if (!fs.existsSync(dataDir)) {
-  fs.mkdirSync(dataDir, { recursive: true });
+  try {
+    if (!fs.existsSync(dataDir)) {
+      fs.mkdirSync(dataDir, { recursive: true });
+    }
+    return path.join(dataDir, 'animeverse.db');
+  } catch {
+    return ':memory:';
+  }
 }
 
-const dbPath = path.join(dataDir, 'animeverse.db');
-export const db = new Database(dbPath);
+function normalizeSqlParam(value: unknown): string | number | bigint | Uint8Array | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'boolean') return value ? 1 : 0;
+  if (
+    typeof value === 'string' ||
+    typeof value === 'number' ||
+    typeof value === 'bigint' ||
+    value instanceof Uint8Array
+  ) {
+    return value;
+  }
+  return String(value);
+}
 
-db.pragma('journal_mode = WAL');
+function toPlainObject(value: unknown): unknown {
+  if (value && typeof value === 'object' && !Array.isArray(value) && !(value instanceof Uint8Array)) {
+    return { ...(value as Record<string, unknown>) };
+  }
+  return value;
+}
+
+function normalizeSqliteError(err: unknown): never {
+  if (err && typeof err === 'object') {
+    const e = err as { code?: unknown; errcode?: unknown; message?: unknown };
+    const msg = typeof e.message === 'string' ? e.message : '';
+    if (
+      (e.errcode === 2067 || msg.includes('UNIQUE constraint failed')) &&
+      e.code !== 'SQLITE_CONSTRAINT_UNIQUE'
+    ) {
+      e.code = 'SQLITE_CONSTRAINT_UNIQUE';
+    }
+  }
+  throw err;
+}
+
+function createNodeSqliteAdapter(dbPath: string): SqliteDatabaseLike {
+  const nodeRequire = createRequire(import.meta.url);
+  const { DatabaseSync } = nodeRequire('node:sqlite') as {
+    DatabaseSync: new (location: string) => {
+      exec: (sql: string) => void;
+      prepare: (sql: string) => {
+        get: (...params: unknown[]) => unknown;
+        all: (...params: unknown[]) => unknown[];
+        run: (...params: unknown[]) => { changes: number | bigint; lastInsertRowid: number | bigint };
+      };
+    };
+  };
+
+  let raw: InstanceType<typeof DatabaseSync>;
+  try {
+    raw = new DatabaseSync(dbPath);
+  } catch {
+    raw = new DatabaseSync(':memory:');
+  }
+
+  let txDepth = 0;
+
+  return {
+    exec(sql: string) {
+      try {
+        raw.exec(sql);
+      } catch (err) {
+        normalizeSqliteError(err);
+      }
+    },
+    pragma(statement: string) {
+      try {
+        raw.exec(`PRAGMA ${statement}`);
+      } catch {
+        // Non-fatal pragma on serverless / in-memory databases
+      }
+    },
+    prepare(sql: string): PreparedStatementLike {
+      const stmt = raw.prepare(sql);
+      return {
+        get(...params: unknown[]) {
+          try {
+            const row = stmt.get(...params.map(normalizeSqlParam));
+            return row === undefined ? undefined : toPlainObject(row);
+          } catch (err) {
+            normalizeSqliteError(err);
+          }
+        },
+        all(...params: unknown[]) {
+          try {
+            const rows = stmt.all(...params.map(normalizeSqlParam));
+            return Array.isArray(rows) ? rows.map(toPlainObject) : [];
+          } catch (err) {
+            normalizeSqliteError(err);
+          }
+        },
+        run(...params: unknown[]): RunResult {
+          try {
+            const res = stmt.run(...params.map(normalizeSqlParam));
+            return {
+              changes: Number(res.changes ?? 0),
+              lastInsertRowid: Number(res.lastInsertRowid ?? 0),
+            };
+          } catch (err) {
+            normalizeSqliteError(err);
+          }
+        },
+      };
+    },
+    transaction<T extends (...args: never[]) => unknown>(fn: T): T {
+      const wrapped = ((...args: Parameters<T>) => {
+        const currentDepth = txDepth;
+        const savepointName = `sp_${currentDepth}`;
+        if (currentDepth === 0) {
+          raw.exec('BEGIN');
+        } else {
+          raw.exec(`SAVEPOINT ${savepointName}`);
+        }
+        txDepth += 1;
+        try {
+          const result = fn(...args);
+          if (currentDepth === 0) {
+            raw.exec('COMMIT');
+          } else {
+            raw.exec(`RELEASE SAVEPOINT ${savepointName}`);
+          }
+          return result;
+        } catch (err) {
+          try {
+            if (currentDepth === 0) {
+              raw.exec('ROLLBACK');
+            } else {
+              raw.exec(`ROLLBACK TO SAVEPOINT ${savepointName}`);
+              raw.exec(`RELEASE SAVEPOINT ${savepointName}`);
+            }
+          } catch {
+            // Ignore rollback error if transaction is already closed
+          }
+          throw err;
+        } finally {
+          txDepth = Math.max(0, txDepth - 1);
+        }
+      }) as T;
+      return wrapped;
+    },
+  };
+}
+
+function openDatabase(): SqliteDatabaseLike {
+  const dbPath = resolveDatabasePath();
+
+  // On Vercel Serverless Functions, use Node 22's built-in node:sqlite directly
+  // to avoid native C++ addon bundling/dlopen failures (HTTP 500).
+  if (!isVercel) {
+    try {
+      const nodeRequire = createRequire(import.meta.url);
+      // Computed specifier keeps native addon out of Vercel's static serverless bundle trace
+      const betterSqliteName = ['better', 'sqlite3'].join('-');
+      const BetterSqlite3 = nodeRequire(betterSqliteName) as new (
+        filename: string
+      ) => SqliteDatabaseLike;
+      return new BetterSqlite3(dbPath);
+    } catch {
+      // Gracefully fall back to built-in node:sqlite if better-sqlite3 native bindings are unavailable
+    }
+  }
+
+  return createNodeSqliteAdapter(dbPath);
+}
+
+export const db: SqliteDatabaseLike = openDatabase();
+
+if (!isVercel) {
+  db.pragma('journal_mode = WAL');
+}
 db.pragma('foreign_keys = ON');
 
+let databaseInitialized = false;
+
 export function initDatabase(): void {
+  if (databaseInitialized) return;
+  databaseInitialized = true;
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,

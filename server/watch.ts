@@ -51,8 +51,12 @@ export const VIDEO_UPLOAD_DIR =
   process.env.VERCEL === '1'
     ? path.join('/tmp', 'animeverse-uploads', 'videos')
     : path.resolve(process.cwd(), 'uploads', 'videos');
-if (!fs.existsSync(VIDEO_UPLOAD_DIR)) {
-  fs.mkdirSync(VIDEO_UPLOAD_DIR, { recursive: true });
+try {
+  if (!fs.existsSync(VIDEO_UPLOAD_DIR)) {
+    fs.mkdirSync(VIDEO_UPLOAD_DIR, { recursive: true });
+  }
+} catch {
+  // Non-fatal on read-only serverless filesystems
 }
 
 const MAX_VIDEO_UPLOAD_BYTES = 250 * 1024 * 1024; // 250 MB

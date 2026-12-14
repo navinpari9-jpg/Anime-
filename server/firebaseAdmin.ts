@@ -1,15 +1,55 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type { Readable } from 'node:stream';
+import { fileURLToPath } from 'node:url';
 import { getApp, getApps, initializeApp, type App } from 'firebase-admin/app';
 import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 import { getStorage } from 'firebase-admin/storage';
-import appletConfig from '../firebase-applet-config.json' with { type: 'json' };
 
-const projectId =
-  appletConfig.projectId && appletConfig.projectId !== 'remixed-project-id'
-    ? appletConfig.projectId.trim()
-    : '';
+interface FirebaseAppletPublicConfig {
+  projectId?: string;
+  storageBucket?: string;
+}
 
-const storageBucket = appletConfig.storageBucket ? appletConfig.storageBucket.trim() : '';
+const DEFAULT_PUBLIC_FIREBASE_CONFIG: Required<FirebaseAppletPublicConfig> = {
+  projectId: 'knitted-insight-mq6d2',
+  storageBucket: 'knitted-insight-mq6d2.firebasestorage.app',
+};
+
+function loadPublicFirebaseConfig(): Required<FirebaseAppletPublicConfig> {
+  const candidates: string[] = [path.resolve(process.cwd(), 'firebase-applet-config.json')];
+  try {
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    candidates.push(path.resolve(dir, '../firebase-applet-config.json'));
+  } catch {
+    // Ignore if import.meta.url cannot be converted to a file path
+  }
+
+  for (const filePath of candidates) {
+    try {
+      if (fs.existsSync(filePath)) {
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as FirebaseAppletPublicConfig;
+        const parsedProjectId =
+          typeof parsed.projectId === 'string' &&
+          parsed.projectId.trim() &&
+          parsed.projectId !== 'remixed-project-id'
+            ? parsed.projectId.trim()
+            : DEFAULT_PUBLIC_FIREBASE_CONFIG.projectId;
+        const parsedBucket =
+          typeof parsed.storageBucket === 'string' && parsed.storageBucket.trim()
+            ? parsed.storageBucket.trim()
+            : DEFAULT_PUBLIC_FIREBASE_CONFIG.storageBucket;
+        return { projectId: parsedProjectId, storageBucket: parsedBucket };
+      }
+    } catch {
+      // Try next candidate or fall back to public defaults
+    }
+  }
+
+  return DEFAULT_PUBLIC_FIREBASE_CONFIG;
+}
+
+const { projectId, storageBucket } = loadPublicFirebaseConfig();
 
 let adminApp: App | null = null;
 
