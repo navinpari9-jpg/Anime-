@@ -1,43 +1,72 @@
 rules_version = '2';
 
-// Firebase Storage Security Rules for ANIMEVERSE Authorized Episode Media
-// Deploy with: firebase deploy --only storage
+// ANIMEVERSE — Restrictive Firebase Cloud Storage Security Rules (Stage 2)
+// Project: knitted-insight-mq6d2
+// Deploy ONLY after Cloud Storage is enabled: firebase deploy --only storage
+// NEVER deploy permissive test rules (e.g., allow read, write: if true).
 service firebase.storage {
   match /b/{bucket}/o {
     function isSignedIn() {
-      return request.auth != null;
+      return request.auth != null && request.auth.uid != null;
     }
 
-    function isAdmin() {
+    // Verified administrators only (server-verified custom claims or verified admin email)
+    function isVerifiedAdmin() {
       return isSignedIn() && (
         request.auth.token.admin == true ||
         request.auth.token.role == 'admin' ||
-        request.auth.token.email == 'navinpari9@gmail.com'
+        (request.auth.token.email_verified == true &&
+          request.auth.token.email == 'navinpari9@gmail.com')
       );
     }
 
-    function isAllowedVideoUpload(fileName) {
+    // Authenticated authorized users for private episode files:
+    // - Always requires Firebase Authentication (public bucket access is strictly disabled).
+    // - Verified admins may read any episode file.
+    // - Authenticated viewers may only read episodes explicitly marked verified or granted
+    //   an authorized_viewer claim; primary playback uses short-lived backend-signed access.
+    function isAuthorizedPrivateReader() {
+      return isSignedIn() && (
+        isVerifiedAdmin() ||
+        request.auth.token.authorized_viewer == true ||
+        (resource != null &&
+          resource.metadata != null &&
+          resource.metadata.permissionStatus == 'verified')
+      );
+    }
+
+    function isPermittedVideoFile(fileName) {
       return request.resource != null &&
         request.resource.size > 0 &&
         request.resource.size <= 250 * 1024 * 1024 &&
-        fileName.matches('^[1-9][0-9]*\\.(mp4|webm)$') &&
-        request.resource.contentType in ['video/mp4', 'video/webm'];
+        (
+          (fileName.matches('^[1-9][0-9]{0,4}\\.mp4$') &&
+            request.resource.contentType == 'video/mp4') ||
+          (fileName.matches('^[1-9][0-9]{0,4}\\.webm$') &&
+            request.resource.contentType == 'video/webm')
+        );
+    }
+
+    function hasValidUploadOwnership(animeId, seasonNumber) {
+      return request.resource.metadata != null &&
+        request.resource.metadata.uploaderUid == request.auth.uid &&
+        request.resource.metadata.animeId == animeId &&
+        request.resource.metadata.seasonNumber == seasonNumber;
     }
 
     // Canonical organized episode folder structure:
     // /anime/{animeId}/seasons/{seasonNumber}/episodes/{episodeNumber}.{mp4|webm}
-    // Private by default: only admins can upload/delete directly;
-    // authenticated playback is issued through short-lived server-verified playback access.
     match /anime/{animeId}/seasons/{seasonNumber}/episodes/{fileName} {
-      allow read: if isAdmin();
-      allow create, update: if isAdmin() &&
+      allow read: if isAuthorizedPrivateReader();
+      allow create, update: if isVerifiedAdmin() &&
         animeId.matches('^[1-9][0-9]{0,7}$') &&
         seasonNumber.matches('^[1-9][0-9]{0,3}$') &&
-        isAllowedVideoUpload(fileName);
-      allow delete: if isAdmin();
+        isPermittedVideoFile(fileName) &&
+        hasValidUploadOwnership(animeId, seasonNumber);
+      allow delete: if isVerifiedAdmin();
     }
 
-    // Deny all other paths by default
+    // Deny all other paths by default (no public bucket access anywhere)
     match /{allPaths=**} {
       allow read, write: if false;
     }

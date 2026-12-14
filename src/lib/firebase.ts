@@ -9,21 +9,16 @@ import {
 import { getStorage, type FirebaseStorage } from 'firebase/storage';
 import appletFirebaseConfig from '../../firebase-applet-config.json';
 
-function readEnv(key: string): string {
-  const val = (import.meta.env as Record<string, unknown>)[key];
-  return typeof val === 'string' ? val.trim() : '';
-}
-
 const firebaseConfig: FirebaseOptions = {
-  apiKey: readEnv('VITE_FIREBASE_API_KEY') || appletFirebaseConfig.apiKey || '',
-  authDomain: readEnv('VITE_FIREBASE_AUTH_DOMAIN') || appletFirebaseConfig.authDomain || '',
-  projectId: readEnv('VITE_FIREBASE_PROJECT_ID') || appletFirebaseConfig.projectId || '',
-  storageBucket: readEnv('VITE_FIREBASE_STORAGE_BUCKET') || appletFirebaseConfig.storageBucket || '',
-  messagingSenderId:
-    readEnv('VITE_FIREBASE_MESSAGING_SENDER_ID') || appletFirebaseConfig.messagingSenderId || '',
-  appId: readEnv('VITE_FIREBASE_APP_ID') || appletFirebaseConfig.appId || '',
+  apiKey: appletFirebaseConfig.apiKey || '',
+  authDomain: appletFirebaseConfig.authDomain || '',
+  projectId: appletFirebaseConfig.projectId || '',
+  storageBucket: appletFirebaseConfig.storageBucket || '',
+  messagingSenderId: appletFirebaseConfig.messagingSenderId || '',
+  appId: appletFirebaseConfig.appId || '',
 };
 
+export const firebaseProjectId: string = firebaseConfig.projectId || '';
 export const firebaseStorageBucket: string = firebaseConfig.storageBucket || '';
 
 export const isFirebaseConfigured = Boolean(
@@ -47,8 +42,33 @@ export const persistenceReady: Promise<void> = setPersistence(
   // Gracefully fall back to Firebase's default persistence if browser storage is restricted
 });
 
+export const GOOGLE_DRIVE_SCOPES = [
+  'https://www.googleapis.com/auth/drive',
+  'https://www.googleapis.com/auth/drive.activity',
+  'https://www.googleapis.com/auth/drive.activity.readonly',
+  'https://www.googleapis.com/auth/drive.appdata',
+  'https://www.googleapis.com/auth/drive.apps.readonly',
+  'https://www.googleapis.com/auth/drive.file',
+  'https://www.googleapis.com/auth/drive.install',
+  'https://www.googleapis.com/auth/drive.meet.readonly',
+  'https://www.googleapis.com/auth/drive.metadata',
+  'https://www.googleapis.com/auth/drive.metadata.readonly',
+  'https://www.googleapis.com/auth/drive.photos.readonly',
+  'https://www.googleapis.com/auth/drive.readonly',
+  'https://www.googleapis.com/auth/drive.scripts',
+] as const;
+
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export const googleDriveProvider = new GoogleAuthProvider();
+for (const scope of GOOGLE_DRIVE_SCOPES) {
+  googleDriveProvider.addScope(scope);
+}
+googleDriveProvider.setCustomParameters({
+  prompt: 'consent select_account',
+  include_granted_scopes: 'true',
+});
 
 export function mapFirebaseAuthError(err: unknown): string {
   const code =

@@ -32,6 +32,12 @@ import { WatchPlayer, type ActivePlayerMode } from '../components/WatchPlayer';
 import { useAuth } from '../context/AuthContext';
 import { getAnimeBannerCandidates, getAnimePoster } from '../lib/assets';
 import { api } from '../services/api';
+import {
+  firebaseVideoStorageService,
+  localPreviewStorageService,
+  serverVideoStorageService,
+  type LocalPreviewRecord,
+} from '../services/videoStorageService';
 import type {
   AnimeWatchPayload,
   AvailabilityStatus,
@@ -55,7 +61,7 @@ function resolveEmbedUrlForEpisode(
 
 function getSourceTypeBadge(source: VerifiedEmbeddedSource): string {
   if (source.storageProvider === 'firebase_storage') {
-    return 'Firebase Storage Video';
+    return 'Permanent · Firebase Cloud';
   }
   if (
     source.storageProvider === 'local' ||
@@ -189,10 +195,31 @@ export function WatchPage() {
     playbackUrl: string;
     expiresAt: string;
     playbackEngine: 'html5_video' | 'hls_video';
+    storageProvider: 'firebase_storage' | 'local_server';
   } | null>(null);
   const [loadingPlaybackAccess, setLoadingPlaybackAccess] = useState(false);
   const [playbackAccessError, setPlaybackAccessError] = useState<string | null>(null);
   const [playbackRetryTick, setPlaybackRetryTick] = useState(0);
+  const [preferLocalPreviewFallback, setPreferLocalPreviewFallback] = useState(false);
+
+  // Stage 1 Temporary Local Previews attached during this browser session (development/testing only)
+  const [localPreviewsForAnime, setLocalPreviewsForAnime] = useState<LocalPreviewRecord[]>(() =>
+    Number.isInteger(animeId) && animeId > 0
+      ? localPreviewStorageService.listRecordsForAnimeSync(animeId)
+      : []
+  );
+
+  useEffect(() => {
+    const sync = () => {
+      if (Number.isInteger(animeId) && animeId > 0) {
+        setLocalPreviewsForAnime(localPreviewStorageService.listRecordsForAnimeSync(animeId));
+      } else {
+        setLocalPreviewsForAnime([]);
+      }
+    };
+    sync();
+    return localPreviewStorageService.subscribe(sync);
+  }, [animeId]);
 
   const feedbackTimerRef = useRef<number | null>(null);
   const officialSectionRef = useRef<HTMLElement>(null);
@@ -266,6 +293,7 @@ export function WatchPage() {
       setSelectedEpisodeNumber(clamped);
       setEpisodeRangeIndex(Math.floor((clamped - 1) / 50));
       setSelectedSourceId(null);
+      setPreferLocalPreviewFallback(false);
       setSearchParams({ ep: String(clamped) }, { replace: true });
     },
     [payload, setSearchParams]
@@ -329,6 +357,12 @@ export function WatchPage() {
     return primaryInternal ?? null;
   }, [currentEpisodeSources, selectedSourceId]);
 
+  const activeLocalPreview = useMemo(() => {
+    return (
+      localPreviewsForAnime.find((rec) => rec.episodeNumber === currentEpisode.number) ?? null
+    );
+  }, [localPreviewsForAnime, currentEpisode.number]);
+
   const historyByEpisode = useMemo(() => {
     const map = new Map<number, WatchHistoryEntry>();
     for (const item of episodeHistory) {
@@ -339,11 +373,12 @@ export function WatchPage() {
 
   const currentEpisodeHistory = historyByEpisode.get(currentEpisode.number) ?? null;
 
-  // Fetch short-lived (15-min) playback access from the backend whenever a protected uploaded episode is selected
+  // Fetch short-lived (15-min) playback access via VideoStorageService whenever a protected uploaded episode is selected
   const managedEpisodeId =
     activeEpisodeSource?.requiresPlaybackAuth && activeEpisodeSource.managedEpisodeId
       ? activeEpisodeSource.managedEpisodeId
       : null;
+  const managedStorageProvider = activeEpisodeSource?.storageProvider ?? 'local';
 
   useEffect(() => {
     if (!managedEpisodeId || !user) {
@@ -357,15 +392,31 @@ export function WatchPage() {
     setLoadingPlaybackAccess(true);
     setPlaybackAccessError(null);
 
-    api
-      .requestEpisodePlaybackAccess(managedEpisodeId)
+    const storageAdapter =
+      managedStorageProvider === 'firebase_storage'
+        ? firebaseVideoStorageService
+        : serverVideoStorageService;
+
+    storageAdapter
+      .getPlaybackUrl({
+        episodeId: managedEpisodeId,
+        animeId,
+        episodeNumber: currentEpisode.number,
+      })
       .then((res) => {
         if (cancelled) return;
+        if (!res) {
+          setPlaybackAccess(null);
+          setPlaybackAccessError('Unable to authorize playback for this episode right now.');
+          return;
+        }
         setPlaybackAccess({
-          episodeId: res.episodeId,
-          playbackUrl: res.playbackUrl,
-          expiresAt: res.expiresAt,
+          episodeId: managedEpisodeId,
+          playbackUrl: res.url,
+          expiresAt: res.expiresAt || '',
           playbackEngine: res.playbackEngine,
+          storageProvider:
+            res.provider === 'firebase_storage' ? 'firebase_storage' : 'local_server',
         });
       })
       .catch((err) => {
@@ -384,22 +435,41 @@ export function WatchPage() {
     return () => {
       cancelled = true;
     };
-  }, [managedEpisodeId, user?.id, playbackRetryTick]);
+  }, [managedEpisodeId, managedStorageProvider, animeId, currentEpisode.number, user?.id, playbackRetryTick]);
 
   // Build ActivePlayerMode strictly for full-episode playback
   const activePlayerMode: ActivePlayerMode = useMemo(() => {
+    // Development fallback: play temporary local preview when no permanent episode source exists
+    // OR when the developer explicitly selects the local preview fallback.
+    if ((!activeEpisodeSource || preferLocalPreviewFallback) && activeLocalPreview) {
+      return {
+        kind: 'html5_video',
+        url: activeLocalPreview.objectUrl,
+        streamFormat: 'mp4',
+        label: activeLocalPreview.originalFilename,
+        badge: 'Temporary Local Preview',
+        sourceType: 'owned_video',
+        isTemporaryLocalPreview: true,
+        storageTier: 'temporary_local',
+      };
+    }
+
     if (!activeEpisodeSource) {
       const hasOptInChannel = currentEpisodeSources.some((s) => s.isExternalChannelEmbed);
       return {
         kind: 'episode_unavailable',
         reason: hasOptInChannel
-          ? `No directly hosted MP4 or HLS stream is attached for Episode ${currentEpisode.number} yet. You can select the opt-in official channel embed below, attach an authorized video in Streaming Admin, or view external licensed platforms.`
-          : `No authorized full-episode video source is attached for Episode ${currentEpisode.number} inside ANIMEVERSE yet. ANIMEVERSE only plays owned video uploads, licensed MP4/HLS streams, and explicitly authorized embeds—trailers are never substituted for episodes.`,
+          ? `No directly hosted MP4 or HLS stream is attached for Episode ${currentEpisode.number} yet. You can select the opt-in official channel embed below, attach an authorized video in Streaming Management, or view external licensed platforms.`
+          : `No video is currently attached for Episode ${currentEpisode.number}. ANIMEVERSE plays authorized episode videos or temporary local previews attached in Streaming Management—users are never redirected to YouTube for full episodes.`,
       };
     }
 
     const badge = getSourceTypeBadge(activeEpisodeSource);
     const watchSourceType = getWatchSourceType(activeEpisodeSource);
+    const storageTier =
+      activeEpisodeSource.storageProvider === 'firebase_storage'
+        ? ('permanent_firebase' as const)
+        : ('permanent_server' as const);
 
     // Private uploaded episode: require Firebase Auth and request short-lived server-verified playback access
     if (activeEpisodeSource.requiresPlaybackAuth && activeEpisodeSource.managedEpisodeId) {
@@ -435,6 +505,11 @@ export function WatchPage() {
           badge,
           region: activeEpisodeSource.region,
           sourceType: watchSourceType,
+          storageTier:
+            playbackAccess.storageProvider === 'firebase_storage'
+              ? 'permanent_firebase'
+              : storageTier,
+          accessExpiresAt: playbackAccess.expiresAt,
         };
       }
       return {
@@ -473,6 +548,8 @@ export function WatchPage() {
     };
   }, [
     activeEpisodeSource,
+    activeLocalPreview,
+    preferLocalPreviewFallback,
     currentEpisodeSources,
     currentEpisode.number,
     user,
@@ -659,6 +736,11 @@ export function WatchPage() {
         );
       }
     }
+    for (const preview of localPreviewsForAnime) {
+      if (!map.has(preview.episodeNumber)) {
+        map.set(preview.episodeNumber, 'Local Preview');
+      }
+    }
     return {
       get: (epNum: number): string | null => {
         const specific = map.get(epNum);
@@ -673,7 +755,7 @@ export function WatchPage() {
         return null;
       },
     };
-  }, [allEpisodeSources]);
+  }, [allEpisodeSources, localPreviewsForAnime]);
 
   if (loading) {
     return (
@@ -946,15 +1028,94 @@ export function WatchPage() {
                 </div>
               )}
 
+              {/* Permanent Firebase Cloud Storage Playback Indicator */}
+              {activePlayerMode.kind === 'html5_video' &&
+                activePlayerMode.storageTier === 'permanent_firebase' && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+                    <span className="inline-flex items-center gap-1.5">
+                      <ShieldCheck className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                      <span>
+                        <strong>Permanent Cloud Upload (Firebase Storage):</strong> Playing via
+                        short-lived authorized access. Continue Watching progress saves
+                        automatically.
+                      </span>
+                    </span>
+                    {activeLocalPreview && (
+                      <button
+                        type="button"
+                        onClick={() => setPreferLocalPreviewFallback(true)}
+                        className="rounded border border-emerald-400/40 bg-black/40 px-2.5 py-1 text-[11px] font-medium text-white hover:border-amber-400 transition-colors cursor-pointer"
+                      >
+                        Switch to Dev Local Preview
+                      </button>
+                    )}
+                  </div>
+                )}
+
+              {/* Offer Dev Local Preview Fallback when Permanent Cloud Access is Unavailable */}
+              {activePlayerMode.kind === 'access_error' && activeLocalPreview && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                  <span>
+                    A temporary local preview (<code className="text-white">{activeLocalPreview.originalFilename}</code>) is attached for this episode in your browser session.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPreferLocalPreviewFallback(true)}
+                    className="rounded border border-amber-400/50 bg-[#E50914] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#B20710] transition-colors cursor-pointer"
+                  >
+                    Play Temporary Local Preview
+                  </button>
+                </div>
+              )}
+
+              {/* Temporary Local Preview Notice + Revoke Control */}
+              {activePlayerMode.kind === 'html5_video' &&
+                activePlayerMode.isTemporaryLocalPreview &&
+                activeLocalPreview && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                    <span>
+                      <strong>Temporary Local Preview (Dev Fallback):</strong> Playing{' '}
+                      <code className="text-white">{activeLocalPreview.originalFilename}</code> from
+                      this browser session only. Not permanently uploaded to Firebase Cloud Storage.
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {activeEpisodeSource && preferLocalPreviewFallback && (
+                        <button
+                          type="button"
+                          onClick={() => setPreferLocalPreviewFallback(false)}
+                          className="rounded border border-emerald-400/50 bg-black/50 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-600 hover:text-white transition-colors cursor-pointer"
+                        >
+                          Use Permanent Cloud Stream
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPreferLocalPreviewFallback(false);
+                          localPreviewStorageService.deleteVideo({
+                            localPreviewKey: activeLocalPreview.key,
+                          });
+                        }}
+                        className="rounded border border-amber-400/50 bg-black/50 px-2.5 py-1 text-[11px] font-medium text-white hover:border-[#E50914] hover:bg-[#E50914] transition-colors cursor-pointer"
+                      >
+                        Revoke Local Preview
+                      </button>
+                    </div>
+                  </div>
+                )}
+
               {/* Honest Progress Tracking Notice */}
               <div className="flex items-start gap-2 rounded-md border border-[#1f1f1f] bg-[#0b0b0b] px-3 py-2 text-[11px] text-[#A1A1AA]">
                 <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#E50914]" />
                 <span>
-                  {supportsLiveProgress
-                    ? 'Internal HTML5 playback automatically saves your exact timestamp and syncs Continue Watching.'
-                    : activeEpisodeSource
-                      ? 'Cross-origin embedded players do not report live playback seconds. Use “Mark Ep Watched” or “Log Progress” to update Continue Watching.'
-                      : 'Attach an authorized MP4, WebM, Ogg, or HLS (.m3u8) source in Streaming Admin to stream full episodes directly inside ANIMEVERSE with automatic Continue Watching resume.'}
+                  {activePlayerMode.kind === 'html5_video' &&
+                  activePlayerMode.isTemporaryLocalPreview
+                    ? 'Temporary local previews run locally in your browser for development & testing. Permanent playback requires attaching a server-hosted or cloud-stored video.'
+                    : supportsLiveProgress
+                      ? 'Internal HTML5 playback automatically saves your exact timestamp and syncs Continue Watching.'
+                      : activeEpisodeSource
+                        ? 'Cross-origin embedded players do not report live playback seconds. Use “Mark Ep Watched” or “Log Progress” to update Continue Watching.'
+                        : 'Attach an authorized video or temporary local preview in Admin → Streaming Management to play episodes directly inside ANIMEVERSE.'}
                 </span>
               </div>
 

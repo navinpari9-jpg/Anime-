@@ -1,54 +1,22 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import type { Readable } from 'node:stream';
 import { getApp, getApps, initializeApp, type App } from 'firebase-admin/app';
 import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 import { getStorage } from 'firebase-admin/storage';
+import appletConfig from '../firebase-applet-config.json' with { type: 'json' };
 
-interface AppletFirebaseConfig {
-  projectId?: string;
-  storageBucket?: string;
-}
+const projectId =
+  appletConfig.projectId && appletConfig.projectId !== 'remixed-project-id'
+    ? appletConfig.projectId.trim()
+    : '';
 
-function readAppletConfig(): AppletFirebaseConfig {
-  const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-  if (!fs.existsSync(configPath)) return {};
-  try {
-    return JSON.parse(fs.readFileSync(configPath, 'utf-8')) as AppletFirebaseConfig;
-  } catch {
-    return {};
-  }
-}
-
-const appletConfig = readAppletConfig();
-
-function resolveProjectId(): string {
-  const envProjectId = process.env.FIREBASE_PROJECT_ID?.trim();
-  if (envProjectId) return envProjectId;
-  if (appletConfig.projectId && appletConfig.projectId !== 'remixed-project-id') {
-    return appletConfig.projectId.trim();
-  }
-  return '';
-}
-
-function resolveStorageBucket(): string {
-  const envBucket = process.env.FIREBASE_STORAGE_BUCKET?.trim();
-  if (envBucket) return envBucket;
-  if (appletConfig.storageBucket && appletConfig.storageBucket.trim()) {
-    return appletConfig.storageBucket.trim();
-  }
-  return '';
-}
-
-const projectId = resolveProjectId();
-const storageBucket = resolveStorageBucket();
+const storageBucket = appletConfig.storageBucket ? appletConfig.storageBucket.trim() : '';
 
 let adminApp: App | null = null;
 
 function getFirebaseAdminApp(): App {
   if (!projectId) {
     throw new Error(
-      'Firebase projectId is not configured. Provision Firebase or set FIREBASE_PROJECT_ID.'
+      'Firebase projectId is not configured in firebase-applet-config.json.'
     );
   }
   if (!adminApp) {
@@ -81,7 +49,7 @@ export async function verifyFirebaseIdToken(idToken: string): Promise<DecodedIdT
 export function getAdminStorageBucket() {
   if (!storageBucket) {
     throw new Error(
-      'Firebase storageBucket is not configured. Check firebase-applet-config.json or FIREBASE_STORAGE_BUCKET.'
+      'Firebase storageBucket is not configured in firebase-applet-config.json.'
     );
   }
   const app = getFirebaseAdminApp();
@@ -110,17 +78,189 @@ export async function issueFirebaseStorageSignedReadUrl(
   };
 }
 
+export type FirebaseStorageStatusCode =
+  | 'ready'
+  | 'bucket_not_enabled'
+  | 'iam_unconfigured'
+  | 'unconfigured'
+  | 'unreachable';
+
+export interface FirebaseStorageAvailability {
+  configured: boolean;
+  available: boolean;
+  verified: boolean;
+  projectId: string;
+  bucketName: string;
+  statusCode: FirebaseStorageStatusCode;
+  reason: string;
+  checkedAt: string;
+  requirements: string[];
+}
+
+const STORAGE_STATUS_CACHE_TTL_MS = 60_000;
+const STORAGE_PROBE_TIMEOUT_MS = 4_000;
+let cachedStorageStatus: { value: FirebaseStorageAvailability; expiresAt: number } | null = null;
+
+function buildStorageRequirements(bucketName: string): string[] {
+  return [
+    `Enable Cloud Storage for existing Firebase project "${projectId || 'knitted-insight-mq6d2'}" in Firebase Console (bucket: ${bucketName || 'unconfigured'}).`,
+    'Deploy the prepared restrictive security rules with: firebase deploy --only storage',
+    'Configure bucket CORS rules for your ANIMEVERSE origin to allow browser resumable uploads.',
+    'Grant the backend runtime service account Storage Object Viewer (and Service Account Token Creator for V4 signed playback URLs).',
+  ];
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error('Firebase Storage verification timed out.'));
+    }, timeoutMs);
+    promise
+      .then((res) => {
+        clearTimeout(timer);
+        resolve(res);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
+/**
+ * Safely verifies whether the configured Firebase Cloud Storage bucket is provisioned
+ * and accessible by this backend. Never alters billing, never creates buckets or projects,
+ * and never exposes raw service account credentials.
+ */
+export async function checkFirebaseStorageAvailability(
+  forceRefresh = false
+): Promise<FirebaseStorageAvailability> {
+  const now = Date.now();
+  if (!forceRefresh && cachedStorageStatus && cachedStorageStatus.expiresAt > now) {
+    return cachedStorageStatus.value;
+  }
+
+  const checkedAt = new Date(now).toISOString();
+  const requirements = buildStorageRequirements(storageBucket);
+
+  if (!projectId || !storageBucket) {
+    const status: FirebaseStorageAvailability = {
+      configured: false,
+      available: false,
+      verified: false,
+      projectId,
+      bucketName: storageBucket,
+      statusCode: 'unconfigured',
+      reason:
+        'Firebase storageBucket is not configured in firebase-applet-config.json.',
+      checkedAt,
+      requirements,
+    };
+    cachedStorageStatus = { value: status, expiresAt: now + STORAGE_STATUS_CACHE_TTL_MS };
+    return status;
+  }
+
+  try {
+    const bucket = getAdminStorageBucket();
+    const [exists] = await withTimeout(bucket.exists(), STORAGE_PROBE_TIMEOUT_MS);
+
+    if (!exists) {
+      const status: FirebaseStorageAvailability = {
+        configured: true,
+        available: false,
+        verified: false,
+        projectId,
+        bucketName: storageBucket,
+        statusCode: 'bucket_not_enabled',
+        reason: `Cloud Storage bucket "${storageBucket}" is not yet enabled on project "${projectId}". Use Local Preview until Firebase Storage is activated.`,
+        checkedAt,
+        requirements,
+      };
+      cachedStorageStatus = { value: status, expiresAt: now + STORAGE_STATUS_CACHE_TTL_MS };
+      return status;
+    }
+
+    const status: FirebaseStorageAvailability = {
+      configured: true,
+      available: true,
+      verified: true,
+      projectId,
+      bucketName: storageBucket,
+      statusCode: 'ready',
+      reason: `Firebase Cloud Storage bucket "${storageBucket}" is configured and verified for permanent episode uploads.`,
+      checkedAt,
+      requirements: [],
+    };
+    cachedStorageStatus = { value: status, expiresAt: now + STORAGE_STATUS_CACHE_TTL_MS };
+    return status;
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : '';
+    const lower = rawMsg.toLowerCase();
+    const httpCode =
+      err && typeof err === 'object' && 'code' in err ? Number((err as { code?: unknown }).code) : 0;
+
+    let statusCode: FirebaseStorageStatusCode = 'bucket_not_enabled';
+    let reason = `Cloud Storage bucket "${storageBucket}" is currently unavailable on project "${projectId}". Enable Firebase Cloud Storage before uploading permanent videos.`;
+
+    if (httpCode === 404 || lower.includes('not found') || lower.includes('does not exist')) {
+      statusCode = 'bucket_not_enabled';
+      reason = `Cloud Storage bucket "${storageBucket}" has not been created/enabled yet on project "${projectId}" (Google AI Studio Starter Tier does not provision Cloud Storage).`;
+    } else if (
+      httpCode === 401 ||
+      httpCode === 403 ||
+      lower.includes('could not load the default credentials') ||
+      lower.includes('default credentials') ||
+      lower.includes('permission') ||
+      lower.includes('forbidden') ||
+      lower.includes('unauthorized')
+    ) {
+      statusCode = 'iam_unconfigured';
+      reason = `Cloud Storage bucket "${storageBucket}" could not be verified by the backend (bucket not enabled on Starter Tier or backend storage IAM permissions are not yet configured).`;
+    } else if (lower.includes('timed out') || lower.includes('network') || lower.includes('enotfound')) {
+      statusCode = 'unreachable';
+      reason = `Unable to reach Firebase Cloud Storage for "${storageBucket}" right now. Check network connectivity and bucket availability.`;
+    }
+
+    const status: FirebaseStorageAvailability = {
+      configured: true,
+      available: false,
+      verified: false,
+      projectId,
+      bucketName: storageBucket,
+      statusCode,
+      reason,
+      checkedAt,
+      requirements,
+    };
+    cachedStorageStatus = { value: status, expiresAt: now + STORAGE_STATUS_CACHE_TTL_MS };
+    return status;
+  }
+}
+
+export interface FirebaseStorageObjectMetadata {
+  size: number;
+  contentType: string;
+  customMetadata: Record<string, string>;
+}
+
 export async function getFirebaseStorageFileMetadata(
   storagePath: string
-): Promise<{ size: number; contentType: string } | null> {
+): Promise<FirebaseStorageObjectMetadata | null> {
   const bucket = getAdminStorageBucket();
   const file = bucket.file(storagePath);
   const [exists] = await file.exists();
   if (!exists) return null;
   const [meta] = await file.getMetadata();
   const size = Number(meta.size || 0);
-  const contentType = String(meta.contentType || 'video/mp4');
-  return { size, contentType };
+  const contentType = String(meta.contentType || 'video/mp4').toLowerCase();
+  const rawCustom = (meta.metadata || {}) as Record<string, unknown>;
+  const customMetadata: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rawCustom)) {
+    if (v !== undefined && v !== null) {
+      customMetadata[k] = String(v);
+    }
+  }
+  return { size, contentType, customMetadata };
 }
 
 export function openFirebaseStorageReadStream(
@@ -138,6 +278,6 @@ export async function deleteFirebaseStorageObjectIfExists(storagePath: string): 
     const bucket = getAdminStorageBucket();
     await bucket.file(storagePath).delete({ ignoreNotFound: true });
   } catch {
-    // Non-fatal if bucket IAM is not configured in this environment
+    // Non-fatal if bucket is not yet enabled or IAM is not configured in this environment
   }
 }

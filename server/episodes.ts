@@ -13,6 +13,7 @@ import {
 } from './auth.ts';
 import { db } from './db.ts';
 import {
+  checkFirebaseStorageAvailability,
   deleteFirebaseStorageObjectIfExists,
   getFirebaseStorageBucketName,
   getFirebaseStorageFileMetadata,
@@ -58,7 +59,10 @@ export interface AnimeEpisodeRow {
   updated_at: string;
 }
 
-export const EPISODE_STORAGE_ROOT = path.resolve(process.cwd(), 'uploads');
+export const EPISODE_STORAGE_ROOT =
+  process.env.VERCEL === '1'
+    ? path.join('/tmp', 'animeverse-uploads')
+    : path.resolve(process.cwd(), 'uploads');
 const EPISODE_TEMP_DIR = path.resolve(EPISODE_STORAGE_ROOT, '_tmp');
 
 if (!fs.existsSync(EPISODE_STORAGE_ROOT)) {
@@ -100,9 +104,8 @@ const SAFE_LEGACY_EPISODE_STORAGE_PATH_RE =
 const SAFE_CSV_STORAGE_PATH_RE =
   /^(?:gs:\/\/[a-z0-9._-]+\/)?anime\/[A-Za-z0-9._\-\/]{1,240}$/i;
 
-// Server-only signing key for short-lived playback URLs (never exposed to clients)
-const MEDIA_SIGNING_KEY =
-  process.env.MEDIA_SIGNING_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+// Auto-generated server-only signing key for short-lived playback URLs (never exposed to clients)
+const MEDIA_SIGNING_KEY = crypto.randomBytes(32).toString('hex');
 
 export const SHORT_LIVED_PLAYBACK_TTL_SECONDS = 15 * 60; // 15 minutes
 
@@ -737,8 +740,15 @@ const VALID_UPLOAD_STATUSES = new Set<EpisodeUploadStatus>([
 export const adminEpisodesRouter = Router();
 adminEpisodesRouter.use(requireAuth, requireAdmin);
 
+// GET /api/admin/episodes/storage-status — Live Firebase Cloud Storage readiness & verification check
+adminEpisodesRouter.get('/storage-status', async (req: AuthenticatedRequest, res) => {
+  const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+  const firebaseStorage = await checkFirebaseStorageAvailability(forceRefresh);
+  res.json({ firebaseStorage });
+});
+
 // GET /api/admin/episodes/dashboard — Live Admin Dashboard KPIs & Recent Activity
-adminEpisodesRouter.get('/dashboard', (_req: AuthenticatedRequest, res) => {
+adminEpisodesRouter.get('/dashboard', async (_req: AuthenticatedRequest, res) => {
   const animeCountRow = db
     .prepare(
       `SELECT COUNT(*) as total FROM (
@@ -770,6 +780,8 @@ adminEpisodesRouter.get('/dashboard', (_req: AuthenticatedRequest, res) => {
     )
     .all() as AnimeEpisodeRow[];
 
+  const firebaseStorage = await checkFirebaseStorageAvailability(false);
+
   res.json({
     metrics: {
       totalAnime: Number(animeCountRow?.total || 0),
@@ -781,8 +793,9 @@ adminEpisodesRouter.get('/dashboard', (_req: AuthenticatedRequest, res) => {
       totalStorageBytes: Number(statsRow?.total_storage_bytes || 0),
     },
     storageInfo: {
-      mode: 'firebase_cloud_storage_resumable',
+      mode: firebaseStorage.available ? 'firebase_cloud_storage_resumable' : 'local_preview_fallback',
       firebaseStorageBucket: resolveConfiguredStorageBucket(),
+      firebaseStorage,
       folderTemplate: 'anime/{animeId}/seasons/{seasonNumber}/episodes/{episodeNumber}.{mp4|webm}',
       maxUploadBytes: MAX_EPISODE_UPLOAD_BYTES,
     },
@@ -840,8 +853,8 @@ adminEpisodesRouter.get('/', (req: AuthenticatedRequest, res) => {
   });
 });
 
-// POST /api/admin/episodes/register-upload — Persist episode metadata after Firebase Cloud Storage uploadBytesResumable completes
-adminEpisodesRouter.post('/register-upload', (req: AuthenticatedRequest, res: Response) => {
+// POST /api/admin/episodes/register-upload — Verify & persist episode metadata after Firebase Cloud Storage uploadBytesResumable completes
+adminEpisodesRouter.post('/register-upload', async (req: AuthenticatedRequest, res: Response) => {
   const body = (req.body || {}) as Record<string, unknown>;
   const animeId = Number(body.animeId);
   const seasonNumber = Number(body.seasonNumber || 1);
@@ -853,9 +866,8 @@ adminEpisodesRouter.post('/register-upload', (req: AuthenticatedRequest, res: Re
     String(body.episodeTitle || '')
       .trim()
       .slice(0, 200) || `Episode ${episodeNumber}`;
-  const storagePath = String(body.storagePath || '')
-    .trim()
-    .replace(/^\/+/, '');
+  const rawStoragePath = String(body.storagePath || '').trim();
+  const storagePath = rawStoragePath.replace(/^\/+/, '');
   const contentType = String(body.contentType || '')
     .trim()
     .toLowerCase();
@@ -884,6 +896,13 @@ adminEpisodesRouter.post('/register-upload', (req: AuthenticatedRequest, res: Re
     res.status(400).json({ error: 'Episode number must be between 1 and 5000.' });
     return;
   }
+  if (/^(blob:|data:|https?:)/i.test(rawStoragePath)) {
+    res.status(400).json({
+      error:
+        'Temporary browser Object URLs and direct HTTP URLs cannot be registered as Firebase Storage paths.',
+    });
+    return;
+  }
   if (!isValidCanonicalEpisodeStoragePath(storagePath, animeId, seasonNumber, episodeNumber)) {
     res.status(400).json({
       error: `storagePath must match anime/${animeId}/seasons/${seasonNumber}/episodes/${episodeNumber}.{mp4|webm}.`,
@@ -896,9 +915,90 @@ adminEpisodesRouter.post('/register-upload', (req: AuthenticatedRequest, res: Re
     });
     return;
   }
+  const pathExt = path.extname(storagePath).toLowerCase();
+  if (
+    (pathExt === '.mp4' && contentType !== 'video/mp4') ||
+    (pathExt === '.webm' && contentType !== 'video/webm')
+  ) {
+    res.status(400).json({
+      error: 'Video file extension does not match declared contentType.',
+    });
+    return;
+  }
   if (!Number.isFinite(fileSize) || fileSize <= 0 || fileSize > MAX_EPISODE_UPLOAD_BYTES) {
     res.status(400).json({
       error: 'fileSize must be between 1 byte and 250 MB.',
+    });
+    return;
+  }
+
+  // Never register a Firebase Cloud Storage upload when the bucket is not enabled & verified.
+  const storageStatus = await checkFirebaseStorageAvailability(false);
+  if (!storageStatus.available || !storageStatus.verified) {
+    res.status(503).json({
+      error: storageStatus.reason,
+      code: 'firebase_storage_unavailable',
+      statusCode: storageStatus.statusCode,
+    });
+    return;
+  }
+
+  // Server-side verification of the uploaded object's existence, metadata, and upload ownership
+  let verifiedFileSize = Math.floor(fileSize);
+  let verifiedContentType = contentType;
+  try {
+    const remoteMeta = await getFirebaseStorageFileMetadata(storagePath);
+    if (!remoteMeta) {
+      res.status(404).json({
+        error:
+          'Uploaded video file was not found in Firebase Cloud Storage. Complete the resumable upload before registering metadata.',
+        code: 'firebase_object_not_found',
+      });
+      return;
+    }
+
+    if (!FIRST_RELEASE_ALLOWED_MIMES.has(remoteMeta.contentType)) {
+      res.status(400).json({
+        error: `Uploaded Cloud Storage object has unsupported content type "${remoteMeta.contentType}". Only video/mp4 and video/webm are permitted.`,
+      });
+      return;
+    }
+
+    if (remoteMeta.size <= 0 || remoteMeta.size > MAX_EPISODE_UPLOAD_BYTES) {
+      res.status(400).json({
+        error: 'Uploaded Cloud Storage object size is invalid or exceeds the 250 MB limit.',
+      });
+      return;
+    }
+
+    // Enforce upload ownership when customMetadata.uploaderUid is present on the object
+    const callerUid = req.firebaseUser?.uid || '';
+    const objectUploaderUid = remoteMeta.customMetadata.uploaderUid || '';
+    if (objectUploaderUid && callerUid && objectUploaderUid !== callerUid) {
+      res.status(403).json({
+        error: 'Upload ownership verification failed: object uploader UID does not match authenticated administrator.',
+        code: 'upload_ownership_mismatch',
+      });
+      return;
+    }
+
+    if (
+      remoteMeta.customMetadata.animeId &&
+      Number(remoteMeta.customMetadata.animeId) !== animeId
+    ) {
+      res.status(400).json({
+        error: 'Uploaded object metadata animeId does not match the requested episode.',
+      });
+      return;
+    }
+
+    verifiedFileSize = Math.floor(remoteMeta.size);
+    verifiedContentType = remoteMeta.contentType;
+  } catch {
+    res.status(503).json({
+      error:
+        'Unable to verify uploaded object metadata in Firebase Cloud Storage. Confirm bucket access and backend storage IAM roles.',
+      code: 'firebase_storage_verification_failed',
     });
     return;
   }
@@ -931,7 +1031,7 @@ adminEpisodesRouter.post('/register-upload', (req: AuthenticatedRequest, res: Re
     return;
   }
 
-  const videoFormat = contentType === 'video/webm' ? 'webm' : 'mp4';
+  const videoFormat = verifiedContentType === 'video/webm' ? 'webm' : 'mp4';
   upsertAnimeCatalogMinimal(animeId, animeTitle, poster);
 
   let savedId: number;
@@ -961,10 +1061,10 @@ adminEpisodesRouter.post('/register-upload', (req: AuthenticatedRequest, res: Re
       episodeTitle,
       storagePath,
       videoFormat,
-      contentType,
+      verifiedContentType,
       duration,
       duration,
-      Math.floor(fileSize),
+      verifiedFileSize,
       originalFilename,
       permissionStatus,
       existing.id
@@ -992,9 +1092,9 @@ adminEpisodesRouter.post('/register-upload', (req: AuthenticatedRequest, res: Re
         episodeTitle,
         storagePath,
         videoFormat,
-        contentType,
+        verifiedContentType,
         duration,
-        Math.floor(fileSize),
+        verifiedFileSize,
         originalFilename,
         permissionStatus,
         req.user!.id
@@ -1518,6 +1618,92 @@ adminEpisodesRouter.post('/import-csv/commit', (req: AuthenticatedRequest, res) 
   });
 });
 
+// POST /api/admin/episodes/metadata — Save episode metadata (awaiting permanent video upload) without faking upload success
+adminEpisodesRouter.post('/metadata', (req: AuthenticatedRequest, res) => {
+  const body = (req.body || {}) as Record<string, unknown>;
+  const animeId = Number(body.animeId);
+  const seasonNumber = Number(body.seasonNumber || 1);
+  const episodeNumber = Number(body.episodeNumber);
+  const animeTitle =
+    typeof body.animeTitle === 'string' && body.animeTitle.trim()
+      ? body.animeTitle.trim().slice(0, 200)
+      : `Anime #${animeId}`;
+  const poster = typeof body.poster === 'string' ? body.poster.trim().slice(0, 500) : '';
+  const episodeTitle =
+    typeof body.episodeTitle === 'string' && body.episodeTitle.trim()
+      ? body.episodeTitle.trim().slice(0, 200)
+      : `Episode ${episodeNumber}`;
+  const overwrite = body.overwrite === true || body.overwrite === 'true';
+
+  if (!Number.isInteger(animeId) || animeId <= 0) {
+    res.status(400).json({ error: 'Valid Anime MAL ID is required.' });
+    return;
+  }
+  if (!Number.isInteger(seasonNumber) || seasonNumber < 1 || seasonNumber > 100) {
+    res.status(400).json({ error: 'Season number must be between 1 and 100.' });
+    return;
+  }
+  if (!Number.isInteger(episodeNumber) || episodeNumber < 1 || episodeNumber > 5000) {
+    res.status(400).json({ error: 'Episode number must be between 1 and 5000.' });
+    return;
+  }
+
+  upsertAnimeCatalogMinimal(animeId, animeTitle, poster);
+
+  const existing = db
+    .prepare(
+      'SELECT * FROM anime_episodes WHERE anime_id = ? AND season_number = ? AND episode_number = ?'
+    )
+    .get(animeId, seasonNumber, episodeNumber) as AnimeEpisodeRow | undefined;
+
+  if (existing && !overwrite) {
+    res.status(409).json({
+      error: `Duplicate episode metadata: Season ${seasonNumber} Episode ${episodeNumber} already exists for Anime #${animeId}.`,
+      duplicate: true,
+      existingEpisodeId: existing.id,
+    });
+    return;
+  }
+
+  if (existing && overwrite) {
+    db.prepare(
+      `UPDATE anime_episodes
+       SET anime_title = ?, episode_title = ?, updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(animeTitle, episodeTitle, existing.id);
+
+    const updated = db
+      .prepare('SELECT * FROM anime_episodes WHERE id = ?')
+      .get(existing.id) as AnimeEpisodeRow;
+    res.json({
+      episode: serializeEpisodeRecord(updated),
+      notice: 'Episode metadata updated. Permanent video storage is still required before public playback.',
+    });
+    return;
+  }
+
+  const info = db
+    .prepare(
+      `INSERT INTO anime_episodes
+         (anime_id, anime_title, season_number, episode_number, episode_title,
+          storage_path, playback_url, video_format, content_type, storage_provider,
+          duration, file_size_bytes, original_filename, upload_status, permission_status,
+          error_message, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, '', '', '', '', 'local', 0, 0, '', 'awaiting_video', 'pending', '', ?, datetime('now'), datetime('now'))`
+    )
+    .run(animeId, animeTitle, seasonNumber, episodeNumber, episodeTitle, req.user?.id ?? null);
+
+  const created = db
+    .prepare('SELECT * FROM anime_episodes WHERE id = ?')
+    .get(info.lastInsertRowid) as AnimeEpisodeRow;
+
+  res.status(201).json({
+    episode: serializeEpisodeRecord(created),
+    notice:
+      'Episode metadata saved with status "Awaiting Video" (no permanent video uploaded yet).',
+  });
+});
+
 // PUT /api/admin/episodes/:id — Update episode metadata, season/episode number, or permission status
 adminEpisodesRouter.put('/:id', (req: AuthenticatedRequest, res) => {
   const id = Number(req.params.id);
@@ -1747,18 +1933,11 @@ episodePlaybackRouter.post(
             providerName: `Firebase Cloud Storage (${(row.video_format || 'MP4').toUpperCase()})`,
           });
           return;
-        } catch (storageErr) {
-          const detail =
-            storageErr instanceof Error
-              ? storageErr.message
-              : signedUrlErr instanceof Error
-                ? signedUrlErr.message
-                : 'Firebase Storage IAM permissions required.';
+        } catch {
           res.status(503).json({
             error:
-              'Firebase Cloud Storage playback signing is not yet authorized on this backend. Enable Cloud Storage for your Firebase project and grant Storage Object Viewer (plus Service Account Token Creator for V4 signed URLs) to the runtime service account.',
+              'Firebase Cloud Storage playback is currently unavailable. Enable Cloud Storage for project knitted-insight-mq6d2 and grant Storage Object Viewer (plus Service Account Token Creator for V4 signed URLs) to the backend service account.',
             code: 'firebase_storage_iam_required',
-            details: detail,
           });
           return;
         }

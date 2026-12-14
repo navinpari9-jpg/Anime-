@@ -9,12 +9,14 @@ import {
   Database,
   Edit3,
   ExternalLink,
+  Eye,
   FileSpreadsheet,
   FileVideo,
   Filter,
   FolderTree,
   HardDrive,
   Layers,
+  MonitorPlay,
   Pause,
   Play,
   Plus,
@@ -31,6 +33,8 @@ import {
   XCircle,
 } from 'lucide-react';
 import { AnimePoster } from '../components/AnimePoster';
+import { GoogleSignInButton } from '../components/GoogleSignInButton';
+import { LocalVideoPreviewPlayer } from '../components/LocalVideoPreviewPlayer';
 import { useAuth } from '../context/AuthContext';
 import { getAnimePoster } from '../lib/assets';
 import { getVideoExtension, parseEpisodeFilename } from '../lib/episodeParser';
@@ -38,24 +42,42 @@ import { firebaseStorageBucket } from '../lib/firebase';
 import { api } from '../services/api';
 import {
   buildEpisodeStoragePath,
-  createResumableEpisodeUpload,
   validateVideoFileForStorage,
-  type ResumableUploadController,
   type SupportedFirstReleaseVideoExt,
   type SupportedFirstReleaseVideoMime,
 } from '../services/firebaseStorageService';
+import {
+  connectGoogleDrive,
+  hasDriveAccessToken,
+  subscribeDriveAuth,
+} from '../services/googleDriveService';
+import {
+  DEFAULT_VIDEO_STORAGE_PROVIDER,
+  firebaseVideoStorageService,
+  getVideoStorageService,
+  localPreviewStorageService,
+  type LocalPreviewRecord,
+  type VideoStorageProviderId,
+} from '../services/videoStorageService';
 import type {
   AdminEpisodeDashboardPayload,
   AnimeEpisodeRecord,
   CsvValidationPayload,
   EpisodeUploadStatus,
+  FirebaseStorageAvailability,
   JikanAnime,
   PermissionStatus,
 } from '../types/anime';
 
 type WorkspaceTab = 'upload' | 'csv' | 'manage';
-type UploadStorageTarget = 'firebase_storage' | 'local';
-type QueueItemStatus = 'queued' | 'uploading' | 'paused' | 'succeeded' | 'failed' | 'cancelled';
+type QueueItemStatus =
+  | 'queued'
+  | 'uploading'
+  | 'paused'
+  | 'preview_attached'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled';
 
 interface QueuedFileItem {
   localId: string;
@@ -71,6 +93,7 @@ interface QueuedFileItem {
   status: QueueItemStatus;
   error?: string;
   savedEpisode?: AnimeEpisodeRecord;
+  localPreviewKey?: string;
 }
 
 interface BulkUrlRow {
@@ -146,10 +169,15 @@ export function AdminBulkUploadPage() {
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('upload');
 
-  // Dashboard metrics & recent activity
+  // Dashboard metrics, live Firebase Storage availability & recent activity
   const [dashboard, setDashboard] = useState<AdminEpisodeDashboardPayload | null>(null);
   const [loadingDashboard, setLoadingDashboard] = useState(true);
   const [dashboardError, setDashboardError] = useState<string | null>(null);
+  const [firebaseStorageStatus, setFirebaseStorageStatus] =
+    useState<FirebaseStorageAvailability | null>(null);
+  const [checkingFirebaseStorage, setCheckingFirebaseStorage] = useState(false);
+  const [driveConnected, setDriveConnected] = useState<boolean>(() => hasDriveAccessToken());
+  const [connectingDrive, setConnectingDrive] = useState(false);
 
   // Selected Anime + Default Season for Bulk Upload
   const [selectedAnime, setSelectedAnime] = useState<{
@@ -162,10 +190,49 @@ export function AdminBulkUploadPage() {
   const [manualAnimeId, setManualAnimeId] = useState(initialAnimeIdParam);
   const [defaultSeason, setDefaultSeason] = useState<number>(1);
   const [defaultPermission, setDefaultPermission] = useState<PermissionStatus>('verified');
-  const [uploadStorageTarget, setUploadStorageTarget] =
-    useState<UploadStorageTarget>('firebase_storage');
+  const [uploadStorageTarget, setUploadStorageTarget] = useState<VideoStorageProviderId>(
+    DEFAULT_VIDEO_STORAGE_PROVIDER
+  );
   const [authorizedToDistribute, setAuthorizedToDistribute] = useState<boolean>(false);
   const [overwriteDuplicates, setOverwriteDuplicates] = useState<boolean>(false);
+  const [saveMetadataWithLocalPreview, setSaveMetadataWithLocalPreview] = useState<boolean>(true);
+
+  // Quick single-episode metadata form (no video upload required)
+  const [quickEpNumber, setQuickEpNumber] = useState<number>(1);
+  const [quickEpTitle, setQuickEpTitle] = useState<string>('');
+  const [savingQuickMeta, setSavingQuickMeta] = useState<boolean>(false);
+  const [quickMetaFeedback, setQuickMetaFeedback] = useState<string | null>(null);
+  const [quickMetaError, setQuickMetaError] = useState<string | null>(null);
+
+  // Active Temporary Local Video Preview Player state
+  const [activePreviewTarget, setActivePreviewTarget] = useState<
+    | {
+        kind: 'queue_file';
+        localId: string;
+        file: File;
+        fileName: string;
+        fileSizeBytes: number;
+        contentType: string;
+        episodeLabel: string;
+        episodeTitle: string;
+      }
+    | {
+        kind: 'attached_preview';
+        record: LocalPreviewRecord;
+      }
+    | null
+  >(null);
+
+  // Live list of temporary local preview attachments held by LocalPreviewVideoStorageService
+  const [localPreviews, setLocalPreviews] = useState<LocalPreviewRecord[]>(() =>
+    localPreviewStorageService.listAllRecordsSync()
+  );
+  const [editingPreviewKey, setEditingPreviewKey] = useState<string | null>(null);
+  const [previewEditDraft, setPreviewEditDraft] = useState<{
+    seasonNumber: number;
+    episodeNumber: number;
+    episodeTitle: string;
+  }>({ seasonNumber: 1, episodeNumber: 1, episodeTitle: '' });
 
   // Catalog search picker
   const [animeQuery, setAnimeQuery] = useState('');
@@ -181,9 +248,47 @@ export function AdminBulkUploadPage() {
   const [isBatchUploading, setIsBatchUploading] = useState(false);
   const [uploadBanner, setUploadBanner] = useState<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
-  const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
-  const firebaseControllersRef = useRef<Map<string, ResumableUploadController>>(new Map());
+  const uploadControllersRef = useRef<
+    Map<string, { pause?: () => boolean; resume?: () => boolean; cancel: () => void }>
+  >(new Map());
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Subscribe to live changes in LocalPreviewVideoStorageService & Google Drive auth
+  useEffect(() => {
+    const unsubPreview = localPreviewStorageService.subscribe(() => {
+      const nextList = localPreviewStorageService.listAllRecordsSync();
+      setLocalPreviews(nextList);
+      setActivePreviewTarget((prev) => {
+        if (prev?.kind === 'attached_preview') {
+          const updated = nextList.find((r) => r.key === prev.record.key);
+          return updated ? { kind: 'attached_preview', record: updated } : null;
+        }
+        return prev;
+      });
+    });
+    const unsubDrive = subscribeDriveAuth(() => {
+      setDriveConnected(hasDriveAccessToken());
+    });
+    return () => {
+      unsubPreview();
+      unsubDrive();
+    };
+  }, []);
+
+  const handleConnectGoogleDrive = async () => {
+    setConnectingDrive(true);
+    setUploadError(null);
+    try {
+      await connectGoogleDrive();
+      setDriveConnected(true);
+    } catch (err) {
+      setUploadError(
+        err instanceof Error ? err.message : 'Unable to connect to Google Drive.'
+      );
+    } finally {
+      setConnectingDrive(false);
+    }
+  };
 
   // Bulk HLS / MP4 URL attacher
   const [urlRows, setUrlRows] = useState<BulkUrlRow[]>([
@@ -234,12 +339,45 @@ export function AdminBulkUploadPage() {
     try {
       const data = await api.getAdminEpisodesDashboard();
       setDashboard(data);
+      if (data.storageInfo?.firebaseStorage) {
+        setFirebaseStorageStatus(data.storageInfo.firebaseStorage);
+      }
     } catch (err) {
       setDashboardError(err instanceof Error ? err.message : 'Unable to load dashboard metrics.');
     } finally {
       setLoadingDashboard(false);
     }
   }, [isAdmin]);
+
+  const handleRecheckFirebaseStorage = useCallback(async () => {
+    if (!isAdmin) return;
+    setCheckingFirebaseStorage(true);
+    try {
+      const status = await firebaseVideoStorageService.checkAvailability(true);
+      setFirebaseStorageStatus(status);
+    } catch (err) {
+      setFirebaseStorageStatus({
+        configured: Boolean(firebaseStorageBucket),
+        available: false,
+        verified: false,
+        projectId: 'knitted-insight-mq6d2',
+        bucketName: firebaseStorageBucket,
+        statusCode: 'unreachable',
+        reason:
+          err instanceof Error
+            ? err.message
+            : 'Unable to verify Firebase Cloud Storage availability right now.',
+        checkedAt: new Date().toISOString(),
+        requirements: [],
+      });
+    } finally {
+      setCheckingFirebaseStorage(false);
+    }
+  }, [isAdmin]);
+
+  const firebaseStorageReady = Boolean(
+    firebaseStorageStatus?.available && firebaseStorageStatus?.verified
+  );
 
   const loadManagedEpisodes = useCallback(async () => {
     if (!isAdmin) return;
@@ -355,13 +493,10 @@ export function AdminBulkUploadPage() {
 
   // Cleanup active upload controllers on unmount
   useEffect(() => {
-    const controllers = abortControllersRef.current;
-    const fbControllers = firebaseControllersRef.current;
+    const controllers = uploadControllersRef.current;
     return () => {
-      controllers.forEach((ctrl) => ctrl.abort());
+      controllers.forEach((ctrl) => ctrl.cancel());
       controllers.clear();
-      fbControllers.forEach((ctrl) => ctrl.cancel());
-      fbControllers.clear();
     };
   }, []);
 
@@ -478,22 +613,20 @@ export function AdminBulkUploadPage() {
   };
 
   const removeQueueItem = (localId: string) => {
-    const ctrl = abortControllersRef.current.get(localId);
+    const ctrl = uploadControllersRef.current.get(localId);
     if (ctrl) {
-      ctrl.abort();
-      abortControllersRef.current.delete(localId);
+      ctrl.cancel();
+      uploadControllersRef.current.delete(localId);
     }
-    const fbCtrl = firebaseControllersRef.current.get(localId);
-    if (fbCtrl) {
-      fbCtrl.cancel();
-      firebaseControllersRef.current.delete(localId);
-    }
+    setActivePreviewTarget((prev) =>
+      prev?.kind === 'queue_file' && prev.localId === localId ? null : prev
+    );
     setQueue((prev) => prev.filter((item) => item.localId !== localId));
   };
 
   const pauseQueueItem = (localId: string) => {
-    const fbCtrl = firebaseControllersRef.current.get(localId);
-    if (fbCtrl && fbCtrl.pause()) {
+    const ctrl = uploadControllersRef.current.get(localId);
+    if (ctrl?.pause && ctrl.pause()) {
       setQueue((prev) =>
         prev.map((q) => (q.localId === localId ? { ...q, status: 'paused' } : q))
       );
@@ -501,8 +634,8 @@ export function AdminBulkUploadPage() {
   };
 
   const resumeQueueItem = (localId: string) => {
-    const fbCtrl = firebaseControllersRef.current.get(localId);
-    if (fbCtrl && fbCtrl.resume()) {
+    const ctrl = uploadControllersRef.current.get(localId);
+    if (ctrl?.resume && ctrl.resume()) {
       setQueue((prev) =>
         prev.map((q) => (q.localId === localId ? { ...q, status: 'uploading' } : q))
       );
@@ -510,16 +643,68 @@ export function AdminBulkUploadPage() {
   };
 
   const cancelQueueItem = (localId: string) => {
-    const ctrl = abortControllersRef.current.get(localId);
+    const ctrl = uploadControllersRef.current.get(localId);
     if (ctrl) {
-      ctrl.abort();
-      abortControllersRef.current.delete(localId);
+      ctrl.cancel();
+      uploadControllersRef.current.delete(localId);
     }
-    const fbCtrl = firebaseControllersRef.current.get(localId);
-    if (fbCtrl) {
-      fbCtrl.cancel();
-      firebaseControllersRef.current.delete(localId);
+  };
+
+  const handleSaveQuickMetadata = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setQuickMetaError(null);
+    setQuickMetaFeedback(null);
+
+    if (!effectiveAnimeId) {
+      setQuickMetaError('Select an anime from the Jikan catalog or enter a valid Anime MAL ID first.');
+      return;
     }
+
+    setSavingQuickMeta(true);
+    try {
+      const res = await api.saveAdminEpisodeMetadata({
+        animeId: effectiveAnimeId,
+        animeTitle: selectedAnime?.title || '',
+        poster: selectedAnime?.poster || '',
+        seasonNumber: defaultSeason,
+        episodeNumber: quickEpNumber,
+        episodeTitle: quickEpTitle.trim() || `Episode ${quickEpNumber}`,
+        overwrite: overwriteDuplicates,
+      });
+      setQuickMetaFeedback(res.notice);
+      setQuickEpNumber((n) => n + 1);
+      setQuickEpTitle('');
+      await Promise.all([
+        loadDashboard(),
+        loadManagedEpisodes(),
+        loadSelectedAnimeEpisodes(effectiveAnimeId),
+      ]);
+    } catch (err) {
+      setQuickMetaError(err instanceof Error ? err.message : 'Unable to save episode metadata.');
+    } finally {
+      setSavingQuickMeta(false);
+    }
+  };
+
+  const handleSaveLocalPreviewEdit = (key: string) => {
+    setUploadError(null);
+    try {
+      localPreviewStorageService.updateMetadataSync(key, previewEditDraft);
+      setEditingPreviewKey(null);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'Unable to update preview metadata.');
+    }
+  };
+
+  const handleRemoveLocalPreview = async (key: string) => {
+    await localPreviewStorageService.deleteVideo({ localPreviewKey: key });
+    setQueue((prev) =>
+      prev.map((q) =>
+        q.localPreviewKey === key
+          ? { ...q, status: 'queued', progress: 0, localPreviewKey: undefined }
+          : q
+      )
+    );
   };
 
   const uploadSingleQueueItem = useCallback(
@@ -529,8 +714,40 @@ export function AdminBulkUploadPage() {
         return false;
       }
 
+      if (uploadStorageTarget === 'firebase_storage' && !firebaseStorageReady) {
+        const unavailableReason =
+          firebaseStorageStatus?.reason ||
+          'Firebase Cloud Storage bucket is not yet enabled or verified. Switch to Local Preview or Google Drive.';
+        setQueue((prev) =>
+          prev.map((q) =>
+            q.localId === item.localId
+              ? { ...q, status: 'failed', error: unavailableReason }
+              : q
+          )
+        );
+        return false;
+      }
+
+      if (uploadStorageTarget === 'google_drive' && !hasDriveAccessToken()) {
+        const driveReason =
+          'Connect your Google Drive account using "Sign in with Google" before uploading to Google Drive.';
+        setQueue((prev) =>
+          prev.map((q) =>
+            q.localId === item.localId
+              ? { ...q, status: 'failed', error: driveReason }
+              : q
+          )
+        );
+        return false;
+      }
+
       const key = `${item.seasonNumber}:${item.episodeNumber}`;
-      if (!overwriteDuplicates && dbEpisodeKeySet.has(key)) {
+      if (
+        uploadStorageTarget !== 'local_preview' &&
+        uploadStorageTarget !== 'google_drive' &&
+        !overwriteDuplicates &&
+        dbEpisodeKeySet.has(key)
+      ) {
         setQueue((prev) =>
           prev.map((q) =>
             q.localId === item.localId
@@ -547,6 +764,7 @@ export function AdminBulkUploadPage() {
 
       const effectivePerm: PermissionStatus =
         authorizedToDistribute && defaultPermission === 'verified' ? 'verified' : 'pending';
+      const storageService = getVideoStorageService(uploadStorageTarget);
 
       setQueue((prev) =>
         prev.map((q) =>
@@ -556,143 +774,72 @@ export function AdminBulkUploadPage() {
         )
       );
 
-      // PRIMARY MODE: Firebase Cloud Storage resumable upload (uploadBytesResumable) + DB metadata registration
-      if (uploadStorageTarget === 'firebase_storage') {
-        let fbCtrl: ResumableUploadController | null = null;
-        try {
-          fbCtrl = createResumableEpisodeUpload({
-            file: item.file,
-            animeId: effectiveAnimeId,
-            seasonNumber: item.seasonNumber,
-            episodeNumber: item.episodeNumber,
-            episodeTitle: item.episodeTitle.trim() || `Episode ${item.episodeNumber}`,
-            onStateChange: (snap) => {
-              setQueue((prev) =>
-                prev.map((q) => {
-                  if (q.localId !== item.localId) return q;
-                  return {
-                    ...q,
-                    progress: snap.percent,
-                    bytesTransferred: snap.bytesTransferred,
-                    status:
-                      snap.state === 'paused'
-                        ? 'paused'
-                        : snap.state === 'running'
-                          ? 'uploading'
-                          : q.status,
-                  };
-                })
-              );
-            },
-          });
-
-          firebaseControllersRef.current.set(item.localId, fbCtrl);
-          const uploaded = await fbCtrl.promise;
-          firebaseControllersRef.current.delete(item.localId);
-
-          // Persist verified metadata to backend database after Cloud Storage upload completes
-          const registered = await api.registerAdminFirebaseEpisodeUpload({
-            animeId: effectiveAnimeId,
-            animeTitle: selectedAnime?.title || '',
-            poster: selectedAnime?.poster || '',
-            seasonNumber: item.seasonNumber,
-            episodeNumber: item.episodeNumber,
-            episodeTitle: item.episodeTitle.trim() || `Episode ${item.episodeNumber}`,
-            storagePath: uploaded.storagePath,
-            contentType: uploaded.contentType,
-            fileSize: uploaded.fileSize,
-            originalFilename: item.file.name,
-            overwrite: overwriteDuplicates,
-            authorizedToDistribute,
-            permissionStatus: effectivePerm,
-          });
-
-          setQueue((prev) =>
-            prev.map((q) =>
-              q.localId === item.localId
-                ? {
-                    ...q,
-                    status: 'succeeded',
-                    progress: 100,
-                    bytesTransferred: item.file.size,
-                    savedEpisode: registered.episode,
-                    error: undefined,
-                  }
-                : q
-            )
-          );
-          return true;
-        } catch (err) {
-          firebaseControllersRef.current.delete(item.localId);
-          const errCode =
-            err && typeof err === 'object' && 'code' in err
-              ? String((err as { code?: unknown }).code)
-              : '';
-          const isCancelled = errCode === 'storage/canceled';
-          const message = isCancelled
-            ? 'Upload cancelled by admin.'
-            : err instanceof Error
-              ? err.message
-              : 'Firebase Cloud Storage upload failed.';
-          setQueue((prev) =>
-            prev.map((q) =>
-              q.localId === item.localId
-                ? {
-                    ...q,
-                    status: isCancelled ? 'cancelled' : 'failed',
-                    error: message,
-                  }
-                : q
-            )
-          );
-          return false;
-        }
-      }
-
-      // SECONDARY MODE: ANIMEVERSE Server Storage (same canonical path + 15-min signed Range streaming)
-      const controller = new AbortController();
-      abortControllersRef.current.set(item.localId, controller);
-
       try {
-        const result = await api.uploadAdminEpisodeFile(
-          {
-            file: item.file,
-            animeId: effectiveAnimeId,
-            animeTitle: selectedAnime?.title || '',
-            poster: selectedAnime?.poster || '',
-            seasonNumber: item.seasonNumber,
-            episodeNumber: item.episodeNumber,
-            episodeTitle: item.episodeTitle.trim() || `Episode ${item.episodeNumber}`,
-            overwrite: overwriteDuplicates,
-            authorizedToDistribute,
-            permissionStatus: effectivePerm,
+        const result = await storageService.uploadVideo({
+          file: item.file,
+          animeId: effectiveAnimeId,
+          animeTitle: selectedAnime?.title || '',
+          poster: selectedAnime?.poster || '',
+          seasonNumber: item.seasonNumber,
+          episodeNumber: item.episodeNumber,
+          episodeTitle: item.episodeTitle.trim() || `Episode ${item.episodeNumber}`,
+          overwrite: overwriteDuplicates,
+          authorizedToDistribute,
+          permissionStatus: effectivePerm,
+          onControllerReady: (ctrl) => {
+            uploadControllersRef.current.set(item.localId, ctrl);
           },
-          (pct) => {
+          onProgress: (snap) => {
             setQueue((prev) =>
-              prev.map((q) =>
-                q.localId === item.localId
-                  ? {
-                      ...q,
-                      progress: pct,
-                      bytesTransferred: Math.round((pct / 100) * item.file.size),
-                    }
-                  : q
-              )
+              prev.map((q) => {
+                if (q.localId !== item.localId) return q;
+                return {
+                  ...q,
+                  progress: snap.percent,
+                  bytesTransferred: snap.bytesTransferred,
+                  status:
+                    snap.state === 'paused'
+                      ? 'paused'
+                      : snap.state === 'running'
+                        ? 'uploading'
+                        : q.status,
+                };
+              })
             );
           },
-          controller.signal
-        );
+        });
 
-        abortControllersRef.current.delete(item.localId);
+        uploadControllersRef.current.delete(item.localId);
+
+        // Stage 1 Local Video Preview: optionally persist episode metadata as Awaiting Video (never fake uploaded!)
+        let savedMetadataRecord: AnimeEpisodeRecord | undefined = result.savedEpisode;
+        if (result.isTemporary && saveMetadataWithLocalPreview) {
+          try {
+            const metaRes = await api.saveAdminEpisodeMetadata({
+              animeId: effectiveAnimeId,
+              animeTitle: selectedAnime?.title || '',
+              poster: selectedAnime?.poster || '',
+              seasonNumber: item.seasonNumber,
+              episodeNumber: item.episodeNumber,
+              episodeTitle: item.episodeTitle.trim() || `Episode ${item.episodeNumber}`,
+              overwrite: true,
+            });
+            savedMetadataRecord = metaRes.episode;
+          } catch {
+            // Local preview still attaches cleanly even if metadata already exists
+          }
+        }
+
         setQueue((prev) =>
           prev.map((q) =>
             q.localId === item.localId
               ? {
                   ...q,
-                  status: 'succeeded',
+                  status: result.isTemporary ? 'preview_attached' : 'succeeded',
                   progress: 100,
                   bytesTransferred: item.file.size,
-                  savedEpisode: result.episode,
+                  savedEpisode: savedMetadataRecord,
+                  localPreviewKey: result.isTemporary ? result.id : undefined,
                   error: undefined,
                 }
               : q
@@ -700,19 +847,25 @@ export function AdminBulkUploadPage() {
         );
         return true;
       } catch (err) {
-        abortControllersRef.current.delete(item.localId);
-        const isAbort = err instanceof DOMException && err.name === 'AbortError';
-        const message = isAbort
-          ? 'Upload cancelled by admin.'
+        uploadControllersRef.current.delete(item.localId);
+        const errCode =
+          err && typeof err === 'object' && 'code' in err
+            ? String((err as { code?: unknown }).code)
+            : '';
+        const isCancelled =
+          errCode === 'storage/canceled' ||
+          (err instanceof DOMException && err.name === 'AbortError');
+        const message = isCancelled
+          ? 'Action cancelled by admin.'
           : err instanceof Error
             ? err.message
-            : 'Upload failed.';
+            : 'Operation failed.';
         setQueue((prev) =>
           prev.map((q) =>
             q.localId === item.localId
               ? {
                   ...q,
-                  status: isAbort ? 'cancelled' : 'failed',
+                  status: isCancelled ? 'cancelled' : 'failed',
                   error: message,
                 }
               : q
@@ -728,7 +881,10 @@ export function AdminBulkUploadPage() {
       defaultPermission,
       authorizedToDistribute,
       uploadStorageTarget,
+      saveMetadataWithLocalPreview,
       dbEpisodeKeySet,
+      firebaseStorageReady,
+      firebaseStorageStatus,
     ]
   );
 
@@ -738,14 +894,29 @@ export function AdminBulkUploadPage() {
 
     if (!effectiveAnimeId) {
       setUploadError(
-        'Please select an anime from the Jikan catalog or enter a valid Anime MAL ID before uploading.'
+        'Please select an anime from the Jikan catalog or enter a valid Anime MAL ID before proceeding.'
+      );
+      return;
+    }
+
+    if (uploadStorageTarget === 'firebase_storage' && !firebaseStorageReady) {
+      setUploadError(
+        firebaseStorageStatus?.reason ||
+          'Firebase Cloud Storage is currently unavailable because the bucket is not enabled and verified. Switch to Google Drive or Local Preview.'
+      );
+      return;
+    }
+
+    if (uploadStorageTarget === 'google_drive' && !hasDriveAccessToken()) {
+      setUploadError(
+        'Connect your Google Drive account using "Sign in with Google" before uploading to Google Drive.'
       );
       return;
     }
 
     if (queueDuplicateKeys.size > 0 && !overwriteDuplicates) {
       setUploadError(
-        'Duplicate season/episode numbers detected in your upload queue. Edit episode numbers so each file maps cleanly before uploading.'
+        'Duplicate season/episode numbers detected in your queue. Edit episode numbers so each file maps cleanly.'
       );
       return;
     }
@@ -757,7 +928,7 @@ export function AdminBulkUploadPage() {
     );
 
     if (targets.length === 0) {
-      setUploadBanner('No queued or failed episode files to upload.');
+      setUploadBanner('No queued or failed episode files to process.');
       return;
     }
 
@@ -772,15 +943,32 @@ export function AdminBulkUploadPage() {
     }
 
     setIsBatchUploading(false);
-    setUploadBanner(
-      `Batch finished: ${succeededCount} uploaded & saved${
-        failedCount > 0 ? `, ${failedCount} failed or cancelled (you can retry them below).` : '.'
-      }${
-        succeededCount > 0 && !authorizedToDistribute
-          ? ' Saved as Pending until distribution rights are confirmed.'
-          : ''
-      }`
-    );
+
+    if (uploadStorageTarget === 'local_preview') {
+      setUploadBanner(
+        `Attached ${succeededCount} temporary local preview(s) for browser testing only (NOT permanently uploaded to cloud storage).${
+          saveMetadataWithLocalPreview
+            ? ' Episode metadata saved as Awaiting Video.'
+            : ''
+        }${failedCount > 0 ? ` ${failedCount} failed.` : ''}`
+      );
+    } else if (uploadStorageTarget === 'google_drive') {
+      setUploadBanner(
+        `Uploaded ${succeededCount} episode video(s) directly to your Google Drive (ANIMEVERSE/Episodes/Anime ${effectiveAnimeId}/).${
+          failedCount > 0 ? ` ${failedCount} failed or cancelled.` : ''
+        }`
+      );
+    } else {
+      setUploadBanner(
+        `Batch finished: ${succeededCount} uploaded & saved${
+          failedCount > 0 ? `, ${failedCount} failed or cancelled (you can retry them below).` : '.'
+        }${
+          succeededCount > 0 && !authorizedToDistribute
+            ? ' Saved as Pending until distribution rights are confirmed.'
+            : ''
+        }`
+      );
+    }
 
     await Promise.all([
       loadDashboard(),
@@ -790,10 +978,8 @@ export function AdminBulkUploadPage() {
   };
 
   const cancelAllActiveUploads = () => {
-    abortControllersRef.current.forEach((ctrl) => ctrl.abort());
-    abortControllersRef.current.clear();
-    firebaseControllersRef.current.forEach((ctrl) => ctrl.cancel());
-    firebaseControllersRef.current.clear();
+    uploadControllersRef.current.forEach((ctrl) => ctrl.cancel());
+    uploadControllersRef.current.clear();
   };
 
   // Bulk HLS / MP4 URL attachment handlers
@@ -1037,6 +1223,7 @@ export function AdminBulkUploadPage() {
   const queueSummary = useMemo(() => {
     let queued = 0;
     let uploading = 0;
+    let previewAttached = 0;
     let succeeded = 0;
     let failed = 0;
     let totalBytes = 0;
@@ -1044,10 +1231,11 @@ export function AdminBulkUploadPage() {
       totalBytes += item.file.size;
       if (item.status === 'queued') queued += 1;
       else if (item.status === 'uploading' || item.status === 'paused') uploading += 1;
+      else if (item.status === 'preview_attached') previewAttached += 1;
       else if (item.status === 'succeeded') succeeded += 1;
       else failed += 1;
     }
-    return { queued, uploading, succeeded, failed, totalBytes };
+    return { queued, uploading, previewAttached, succeeded, failed, totalBytes };
   }, [queue]);
 
   if (authLoading) {
@@ -1125,6 +1313,13 @@ export function AdminBulkUploadPage() {
           >
             <Radio className="h-3.5 w-3.5" />
             <span>Single Sources &amp; Official Platforms</span>
+          </Link>
+          <Link
+            to="/drive"
+            className="inline-flex h-10 items-center gap-2 rounded-md border border-[#252525] bg-[#111111] px-4 text-xs font-medium text-[#D4D4D8] hover:border-[#E50914] hover:text-white transition-colors"
+          >
+            <Cloud className="h-3.5 w-3.5 text-[#E50914]" />
+            <span>Google Drive Vault</span>
           </Link>
           <button
             type="button"
@@ -1232,6 +1427,15 @@ export function AdminBulkUploadPage() {
                   <span aria-hidden="true">·</span>
                   <span className="text-[#D4D4D8]">
                     Firebase Bucket: {dashboard.storageInfo.firebaseStorageBucket || firebaseStorageBucket}
+                  </span>
+                  <span
+                    className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                      firebaseStorageReady
+                        ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                        : 'border-amber-500/40 bg-amber-500/15 text-amber-200'
+                    }`}
+                  >
+                    {firebaseStorageReady ? 'Verified Ready' : 'Unavailable'}
                   </span>
                 </>
               )}
@@ -1446,27 +1650,109 @@ export function AdminBulkUploadPage() {
                 </label>
               </div>
             )}
+            {/* Quick Single-Episode Metadata Entry (No Cloud Storage Required) */}
+            <form
+              onSubmit={handleSaveQuickMetadata}
+              className="mt-4 rounded-md border border-[#222] bg-[#0a0a0a] p-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-mono text-[10px] uppercase tracking-wider text-[#A1A1AA]">
+                  Quick Add Episode Metadata (Saved as Awaiting Permanent Video)
+                </p>
+                <span className="font-mono text-[10px] text-[#71717A]">
+                  Season {defaultSeason} · No cloud storage required
+                </span>
+              </div>
+              <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-12">
+                <div className="sm:col-span-2">
+                  <label className="block font-mono text-[10px] text-[#71717A]">Episode #</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={5000}
+                    value={quickEpNumber}
+                    onChange={(e) => setQuickEpNumber(Math.max(1, Number(e.target.value) || 1))}
+                    className="mt-1 h-9 w-full rounded border border-[#252525] bg-[#080808] px-2.5 font-mono text-xs text-white focus:border-[#E50914] focus:outline-none"
+                  />
+                </div>
+                <div className="sm:col-span-7">
+                  <label className="block font-mono text-[10px] text-[#71717A]">
+                    Episode Title
+                  </label>
+                  <input
+                    type="text"
+                    value={quickEpTitle}
+                    onChange={(e) => setQuickEpTitle(e.target.value)}
+                    placeholder={`e.g. Episode ${quickEpNumber} title`}
+                    className="mt-1 h-9 w-full rounded border border-[#252525] bg-[#080808] px-3 text-xs text-white placeholder-[#71717A] focus:border-[#E50914] focus:outline-none"
+                  />
+                </div>
+                <div className="sm:col-span-3 flex items-end">
+                  <button
+                    type="submit"
+                    disabled={savingQuickMeta || !effectiveAnimeId}
+                    className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded border border-[#E50914]/60 bg-[#E50914]/15 px-3 text-xs font-semibold text-white hover:bg-[#E50914] disabled:opacity-40 transition-colors cursor-pointer"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    <span>{savingQuickMeta ? 'Saving...' : 'Save Metadata'}</span>
+                  </button>
+                </div>
+              </div>
+              {quickMetaError && (
+                <p className="mt-2 text-[11px] text-[#FCA5A5]">{quickMetaError}</p>
+              )}
+              {quickMetaFeedback && (
+                <p className="mt-2 text-[11px] text-amber-200">{quickMetaFeedback}</p>
+              )}
+            </form>
           </section>
 
-          {/* Step 2: Multi-File Firebase Cloud Storage Upload + Automatic Filename Mapping Queue */}
+          {/* Active Temporary Local Video Preview Player */}
+          {activePreviewTarget && (
+            <section aria-label="Temporary local video preview">
+              {activePreviewTarget.kind === 'queue_file' ? (
+                <LocalVideoPreviewPlayer
+                  file={activePreviewTarget.file}
+                  fileName={activePreviewTarget.fileName}
+                  fileSizeBytes={activePreviewTarget.fileSizeBytes}
+                  contentType={activePreviewTarget.contentType}
+                  episodeLabel={activePreviewTarget.episodeLabel}
+                  episodeTitle={activePreviewTarget.episodeTitle}
+                  onClose={() => setActivePreviewTarget(null)}
+                />
+              ) : (
+                <LocalVideoPreviewPlayer
+                  managedObjectUrl={activePreviewTarget.record.objectUrl}
+                  fileName={activePreviewTarget.record.originalFilename}
+                  fileSizeBytes={activePreviewTarget.record.fileSizeBytes}
+                  contentType={activePreviewTarget.record.contentType}
+                  episodeLabel={formatCode(
+                    activePreviewTarget.record.seasonNumber,
+                    activePreviewTarget.record.episodeNumber
+                  )}
+                  episodeTitle={activePreviewTarget.record.episodeTitle}
+                  onClose={() => setActivePreviewTarget(null)}
+                  onRevokePreview={() => handleRemoveLocalPreview(activePreviewTarget.record.key)}
+                />
+              )}
+            </section>
+          )}
+
+          {/* Step 2: Multi-File Video Selection, Temporary Local Preview & Provider-Independent Storage */}
           <section className="rounded-lg border border-[#252525] bg-[#111111] p-5 space-y-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <p className="font-mono text-[10px] uppercase tracking-[0.14em] text-[#E50914]">
-                  Step 2 · Firebase Cloud Storage Resumable Upload &amp; Auto-Mapping
+                  Step 2 · Episode Video Files &amp; Local Preview (VideoStorageService)
                 </p>
                 <h2 className="mt-0.5 font-display text-lg font-bold text-white">
-                  Upload Multiple Authorized Episode Videos (MP4 / WebM)
+                  Select Multiple Episode Videos (MP4 / WebM)
                 </h2>
                 <p className="mt-1 text-xs text-[#A1A1AA]">
-                  Uses <code className="text-white">uploadBytesResumable</code> with Pause, Resume,
-                  Cancel &amp; Retry. Filenames like{' '}
-                  <code className="text-white">Demon-Slayer-S01E01.mp4</code> or{' '}
-                  <code className="text-white">Ep02_Title.webm</code> auto-map to{' '}
-                  <code className="text-white">
-                    anime/{'{animeId}'}/seasons/{'{season}'}/episodes/{'{episode}'}.mp4
-                  </code>
-                  .
+                  Stage 1 defaults to <strong className="text-white">Temporary Local Preview</strong>{' '}
+                  — test HTML5 playback right now with zero cloud storage or paid billing required.
+                  Filenames like <code className="text-white">Demon-Slayer-S01E01.mp4</code>{' '}
+                  auto-map season and episode numbers.
                 </p>
               </div>
 
@@ -1494,68 +1780,238 @@ export function AdminBulkUploadPage() {
               </div>
             </div>
 
-            {/* Storage Target + Distribution Authorization Controls */}
-            <div className="grid grid-cols-1 gap-3 rounded-md border border-[#222] bg-[#0a0a0a] p-4 lg:grid-cols-12">
-              <div className="lg:col-span-6 space-y-2">
-                <p className="font-mono text-[10px] uppercase tracking-wider text-[#A1A1AA]">
-                  Upload Storage Destination
-                </p>
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    disabled={isBatchUploading}
-                    onClick={() => setUploadStorageTarget('firebase_storage')}
-                    className={`inline-flex h-9 items-center gap-2 rounded-md border px-3 text-xs font-medium transition-colors cursor-pointer ${
-                      uploadStorageTarget === 'firebase_storage'
-                        ? 'border-[#E50914] bg-[#E50914]/15 text-white'
-                        : 'border-[#252525] bg-[#111111] text-[#A1A1AA] hover:text-white'
-                    }`}
-                  >
-                    <Cloud className="h-3.5 w-3.5 text-[#E50914]" />
-                    <span>Firebase Cloud Storage (Resumable)</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isBatchUploading}
-                    onClick={() => setUploadStorageTarget('local')}
-                    className={`inline-flex h-9 items-center gap-2 rounded-md border px-3 text-xs font-medium transition-colors cursor-pointer ${
-                      uploadStorageTarget === 'local'
-                        ? 'border-[#E50914] bg-[#E50914]/15 text-white'
-                        : 'border-[#252525] bg-[#111111] text-[#A1A1AA] hover:text-white'
-                    }`}
-                  >
-                    <HardDrive className="h-3.5 w-3.5 text-[#E50914]" />
-                    <span>ANIMEVERSE Server Storage (Signed Range)</span>
-                  </button>
+            {/* Provider-Independent VideoStorageService Mode Selector */}
+            <div className="space-y-3 rounded-md border border-[#222] bg-[#0a0a0a] p-4">
+              <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
+                <div className="lg:col-span-7 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="font-mono text-[10px] uppercase tracking-wider text-[#A1A1AA]">
+                      Storage Destination (VideoStorageService)
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleRecheckFirebaseStorage}
+                      disabled={checkingFirebaseStorage}
+                      className="inline-flex h-7 items-center gap-1.5 rounded border border-[#2a2a2a] bg-[#111111] px-2.5 font-mono text-[10px] text-[#D4D4D8] hover:border-[#E50914] hover:text-white disabled:opacity-50 transition-colors cursor-pointer"
+                    >
+                      <RefreshCw
+                        className={`h-3 w-3 ${checkingFirebaseStorage ? 'animate-spin text-[#E50914]' : ''}`}
+                      />
+                      <span>
+                        {checkingFirebaseStorage ? 'Checking Bucket...' : 'Verify Firebase Bucket'}
+                      </span>
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={isBatchUploading}
+                      onClick={() => {
+                        setUploadStorageTarget('local_preview');
+                        setUploadError(null);
+                      }}
+                      className={`inline-flex h-9 items-center gap-2 rounded-md border px-3 text-xs font-medium transition-colors cursor-pointer ${
+                        uploadStorageTarget === 'local_preview'
+                          ? 'border-[#E50914] bg-[#E50914]/15 text-white'
+                          : 'border-[#252525] bg-[#111111] text-[#A1A1AA] hover:text-white'
+                      }`}
+                    >
+                      <MonitorPlay className="h-3.5 w-3.5 text-[#E50914]" />
+                      <span>Local Preview</span>
+                      <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[9px] uppercase text-amber-200">
+                        Temporary
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBatchUploading}
+                      onClick={() => {
+                        setUploadStorageTarget('firebase_storage');
+                        setUploadError(null);
+                      }}
+                      className={`inline-flex h-9 items-center gap-2 rounded-md border px-3 text-xs font-medium transition-colors cursor-pointer ${
+                        uploadStorageTarget === 'firebase_storage'
+                          ? firebaseStorageReady
+                            ? 'border-[#E50914] bg-[#E50914]/15 text-white'
+                            : 'border-amber-500/60 bg-amber-500/10 text-amber-100'
+                          : 'border-[#252525] bg-[#111111] text-[#A1A1AA] hover:text-white'
+                      }`}
+                    >
+                      <Cloud
+                        className={`h-3.5 w-3.5 ${firebaseStorageReady ? 'text-emerald-400' : 'text-amber-300'}`}
+                      />
+                      <span>Firebase Cloud Storage</span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 font-mono text-[9px] uppercase ${
+                          firebaseStorageReady
+                            ? 'bg-emerald-500/20 text-emerald-300'
+                            : 'bg-amber-500/20 text-amber-200'
+                        }`}
+                      >
+                        {loadingDashboard && !firebaseStorageStatus
+                          ? 'Checking...'
+                          : firebaseStorageReady
+                            ? 'Verified'
+                            : 'Unavailable'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBatchUploading}
+                      onClick={() => {
+                        setUploadStorageTarget('google_drive');
+                        setUploadError(null);
+                      }}
+                      className={`inline-flex h-9 items-center gap-2 rounded-md border px-3 text-xs font-medium transition-colors cursor-pointer ${
+                        uploadStorageTarget === 'google_drive'
+                          ? 'border-[#E50914] bg-[#E50914]/15 text-white'
+                          : 'border-[#252525] bg-[#111111] text-[#A1A1AA] hover:text-white'
+                      }`}
+                    >
+                      <Cloud
+                        className={`h-3.5 w-3.5 ${driveConnected ? 'text-emerald-400' : 'text-[#E50914]'}`}
+                      />
+                      <span>Google Drive</span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 font-mono text-[9px] uppercase ${
+                          driveConnected
+                            ? 'bg-emerald-500/20 text-emerald-300'
+                            : 'bg-[#262626] text-[#D4D4D8]'
+                        }`}
+                      >
+                        {driveConnected ? 'Connected' : 'Sign In'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBatchUploading}
+                      onClick={() => {
+                        setUploadStorageTarget('local_server');
+                        setUploadError(null);
+                      }}
+                      className={`inline-flex h-9 items-center gap-2 rounded-md border px-3 text-xs font-medium transition-colors cursor-pointer ${
+                        uploadStorageTarget === 'local_server'
+                          ? 'border-[#E50914] bg-[#E50914]/15 text-white'
+                          : 'border-[#252525] bg-[#111111] text-[#A1A1AA] hover:text-white'
+                      }`}
+                    >
+                      <HardDrive className="h-3.5 w-3.5 text-[#E50914]" />
+                      <span>Self-Hosted Server</span>
+                    </button>
+                  </div>
+                  <p className="font-mono text-[10px] text-[#71717A]">
+                    {uploadStorageTarget === 'local_preview'
+                      ? 'Development fallback: creates temporary browser Object URLs (revoked on remove/reload). Never claims files are permanently uploaded.'
+                      : uploadStorageTarget === 'google_drive'
+                        ? 'Uploads MP4/WebM directly from your browser into Google Drive (ANIMEVERSE/Episodes/Anime {id}/Season {n}/). 100% Vercel-friendly with no serverless payload cap.'
+                        : uploadStorageTarget === 'local_server'
+                          ? 'Uploads directly to ANIMEVERSE backend storage with 15-minute signed HTTP 206 byte-range playback.'
+                          : firebaseStorageReady
+                            ? `Permanent Cloud Storage verified on ${firebaseStorageStatus?.bucketName || firebaseStorageBucket}. Resumable MP4/WebM uploads store canonical paths with short-lived playback access.`
+                            : `Firebase Cloud Storage (${firebaseStorageStatus?.bucketName || firebaseStorageBucket || 'unconfigured'}) is unavailable until the bucket is enabled and verified.`}
+                  </p>
                 </div>
-                <p className="font-mono text-[10px] text-[#71717A]">
-                  {uploadStorageTarget === 'firebase_storage'
-                    ? `Target Bucket: ${firebaseStorageBucket || 'unconfigured'} · Private objects (no public download tokens)`
-                    : 'Stores directly on ANIMEVERSE backend storage with 15-minute signed HTTP 206 byte-range playback.'}
-                </p>
+
+                <div className="lg:col-span-5 flex flex-col justify-center rounded-md border border-[#242424] bg-[#0f0f0f] p-3">
+                  {uploadStorageTarget === 'local_preview' ? (
+                    <label className="flex items-start gap-2.5 text-xs text-white cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={saveMetadataWithLocalPreview}
+                        onChange={(e) => setSaveMetadataWithLocalPreview(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 accent-[#E50914] shrink-0"
+                      />
+                      <span>
+                        <strong className="font-semibold">
+                          Also Save Episode Metadata (Awaiting Video)
+                        </strong>
+                        <span className="mt-0.5 block text-[11px] text-[#A1A1AA]">
+                          Persists season, episode number, and title to SQLite with status{' '}
+                          <code className="text-amber-300">awaiting_video</code> while the local
+                          video stays strictly a temporary browser preview.
+                        </span>
+                      </span>
+                    </label>
+                  ) : (
+                    <label className="flex items-start gap-2.5 text-xs text-white cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={authorizedToDistribute}
+                        onChange={(e) => setAuthorizedToDistribute(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 accent-[#E50914] shrink-0"
+                      />
+                      <span>
+                        <strong className="font-semibold">
+                          Distribution Authorization Confirmation
+                        </strong>
+                        <span className="mt-0.5 block text-[11px] text-[#A1A1AA]">
+                          I confirm I own or have explicit legal authorization to distribute these
+                          episode videos on ANIMEVERSE. When unchecked, uploads are saved privately
+                          as <code className="text-amber-300">pending</code>.
+                        </span>
+                      </span>
+                    </label>
+                  )}
+                </div>
               </div>
 
-              <div className="lg:col-span-6 flex flex-col justify-center rounded-md border border-[#242424] bg-[#0f0f0f] p-3">
-                <label className="flex items-start gap-2.5 text-xs text-white cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={authorizedToDistribute}
-                    onChange={(e) => setAuthorizedToDistribute(e.target.checked)}
-                    className="mt-0.5 h-4 w-4 accent-[#E50914] shrink-0"
+              {/* Google Drive Sign-In Prompt when Google Drive target selected and not yet connected */}
+              {uploadStorageTarget === 'google_drive' && !driveConnected && (
+                <div className="flex flex-wrap items-center justify-between gap-4 rounded-md border border-[#E50914]/40 bg-[#140c0d] p-4 text-xs">
+                  <div className="min-w-0 flex-1">
+                    <p className="font-semibold text-white">
+                      Connect Google Drive to Enable Direct Episode Uploads
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-[#D4D4D8]">
+                      Sign in with Google to authorize resumable uploads directly into your{' '}
+                      <code className="text-white">ANIMEVERSE/Episodes</code> Drive folder.
+                    </p>
+                  </div>
+                  <GoogleSignInButton
+                    onClick={handleConnectGoogleDrive}
+                    loading={connectingDrive}
+                    label="Sign in with Google"
                   />
-                  <span>
-                    <strong className="font-semibold">
-                      Distribution Authorization Confirmation
-                    </strong>
-                    <span className="mt-0.5 block text-[11px] text-[#A1A1AA]">
-                      I confirm I own or have explicit legal authorization to distribute these
-                      episode videos on ANIMEVERSE. When unchecked, uploads are saved privately as{' '}
-                      <code className="text-amber-300">pending</code> and cannot play on the Watch
-                      page until verified.
-                    </span>
-                  </span>
-                </label>
-              </div>
+                </div>
+              )}
+
+              {/* Honest Firebase Storage Unavailable Status Banner */}
+              {uploadStorageTarget === 'firebase_storage' && !firebaseStorageReady && (
+                <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs text-amber-100 space-y-2.5">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="flex items-start gap-2 min-w-0">
+                      <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+                      <div>
+                        <p className="font-semibold text-white">
+                          Firebase Cloud Storage Unavailable — Uploads Disabled Until Bucket Is Verified
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-amber-200/90">
+                          {firebaseStorageStatus?.reason ||
+                            `Cloud Storage bucket "${firebaseStorageBucket || 'knitted-insight-mq6d2.firebasestorage.app'}" is not enabled on this project yet.`}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUploadStorageTarget('google_drive');
+                        setUploadError(null);
+                      }}
+                      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded border border-[#E50914]/60 bg-[#E50914]/15 px-3 text-[11px] font-semibold text-white hover:bg-[#E50914] transition-colors cursor-pointer"
+                    >
+                      <Cloud className="h-3.5 w-3.5" />
+                      <span>Use Google Drive Instead</span>
+                    </button>
+                  </div>
+                  {firebaseStorageStatus?.requirements && firebaseStorageStatus.requirements.length > 0 && (
+                    <ul className="list-disc space-y-1 pl-5 font-mono text-[10px] text-amber-200/80">
+                      {firebaseStorageStatus.requirements.map((reqText, idx) => (
+                        <li key={idx}>{reqText}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Drag & Drop Zone */}
@@ -1609,7 +2065,14 @@ export function AdminBulkUploadPage() {
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-xs text-[#D4D4D8]">
                     <span>Files: {queue.length}</span>
                     <span>Total: {formatBytes(queueSummary.totalBytes)}</span>
-                    <span className="text-emerald-300">Uploaded: {queueSummary.succeeded}</span>
+                    {queueSummary.previewAttached > 0 && (
+                      <span className="text-amber-300">
+                        Temp Previews: {queueSummary.previewAttached}
+                      </span>
+                    )}
+                    {queueSummary.succeeded > 0 && (
+                      <span className="text-emerald-300">Uploaded: {queueSummary.succeeded}</span>
+                    )}
                     {queueSummary.failed > 0 && (
                       <span className="text-[#FCA5A5]">Failed/Cancelled: {queueSummary.failed}</span>
                     )}
@@ -1631,11 +2094,29 @@ export function AdminBulkUploadPage() {
                         <button
                           type="button"
                           onClick={() => runBatchUpload(false)}
-                          disabled={queueSummary.queued + queueSummary.failed === 0}
+                          disabled={
+                            queueSummary.queued + queueSummary.failed === 0 ||
+                            (uploadStorageTarget === 'firebase_storage' && !firebaseStorageReady) ||
+                            (uploadStorageTarget === 'google_drive' && !driveConnected)
+                          }
                           className="inline-flex h-9 items-center gap-1.5 rounded-md bg-[#E50914] px-4 text-xs font-semibold text-white hover:bg-[#B20710] disabled:opacity-40 cursor-pointer"
                         >
-                          <Upload className="h-3.5 w-3.5" />
-                          <span>Upload All Queued</span>
+                          {uploadStorageTarget === 'local_preview' ? (
+                            <MonitorPlay className="h-3.5 w-3.5" />
+                          ) : (
+                            <Upload className="h-3.5 w-3.5" />
+                          )}
+                          <span>
+                            {uploadStorageTarget === 'local_preview'
+                              ? 'Attach All as Temporary Local Previews'
+                              : uploadStorageTarget === 'firebase_storage' && !firebaseStorageReady
+                                ? 'Firebase Storage Unavailable'
+                                : uploadStorageTarget === 'google_drive' && !driveConnected
+                                  ? 'Connect Google Drive First'
+                                  : uploadStorageTarget === 'google_drive'
+                                    ? 'Upload All to Google Drive'
+                                    : 'Upload All Queued'}
+                          </span>
                         </button>
                         {queueSummary.failed > 0 && (
                           <button
@@ -1647,15 +2128,20 @@ export function AdminBulkUploadPage() {
                             <span>Retry Failed ({queueSummary.failed})</span>
                           </button>
                         )}
-                        {queueSummary.succeeded > 0 && (
+                        {queueSummary.succeeded + queueSummary.previewAttached > 0 && (
                           <button
                             type="button"
                             onClick={() =>
-                              setQueue((prev) => prev.filter((q) => q.status !== 'succeeded'))
+                              setQueue((prev) =>
+                                prev.filter(
+                                  (q) =>
+                                    q.status !== 'succeeded' && q.status !== 'preview_attached'
+                                )
+                              )
                             }
                             className="inline-flex h-9 items-center gap-1 rounded-md border border-[#252525] bg-[#111111] px-3 text-xs text-[#A1A1AA] hover:text-white cursor-pointer"
                           >
-                            Clear Succeeded
+                            Clear Completed
                           </button>
                         )}
                       </>
@@ -1664,28 +2150,33 @@ export function AdminBulkUploadPage() {
                 </div>
 
                 <div className="overflow-x-auto rounded-md border border-[#252525]">
-                  <table className="w-full min-w-[820px] text-left text-xs">
+                  <table className="w-full min-w-[860px] text-left text-xs">
                     <thead className="border-b border-[#252525] bg-[#0b0b0b] font-mono text-[10px] uppercase tracking-wider text-[#71717A]">
                       <tr>
                         <th className="px-3 py-2.5">File &amp; Format</th>
                         <th className="px-3 py-2.5 w-20">Season</th>
                         <th className="px-3 py-2.5 w-24">Episode #</th>
                         <th className="px-3 py-2.5">Episode Title</th>
-                        <th className="px-3 py-2.5 w-48">Progress &amp; Status</th>
-                        <th className="px-3 py-2.5 w-28 text-right">Actions</th>
+                        <th className="px-3 py-2.5 w-52">Attachment Status</th>
+                        <th className="px-3 py-2.5 w-40 text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#1c1c1c] bg-[#0f0f0f]">
                       {queue.map((item) => {
                         const key = `${item.seasonNumber}:${item.episodeNumber}`;
                         const isQueueDupe =
-                          item.status !== 'succeeded' && queueDuplicateKeys.has(key);
+                          item.status !== 'succeeded' &&
+                          item.status !== 'preview_attached' &&
+                          queueDuplicateKeys.has(key);
                         const isDbDupe =
-                          item.status !== 'succeeded' && dbEpisodeKeySet.has(key);
+                          item.status !== 'succeeded' &&
+                          item.status !== 'preview_attached' &&
+                          dbEpisodeKeySet.has(key);
                         const locked =
                           item.status === 'uploading' ||
                           item.status === 'paused' ||
-                          item.status === 'succeeded';
+                          item.status === 'succeeded' ||
+                          item.status === 'preview_attached';
                         const previewStoragePath = effectiveAnimeId
                           ? buildEpisodeStoragePath(
                               effectiveAnimeId,
@@ -1694,9 +2185,9 @@ export function AdminBulkUploadPage() {
                               item.ext
                             )
                           : `anime/{animeId}/seasons/${item.seasonNumber}/episodes/${item.episodeNumber}.${item.ext}`;
-                        const canPauseResume =
-                          uploadStorageTarget === 'firebase_storage' &&
-                          firebaseControllersRef.current.has(item.localId);
+                        const canPauseResume = Boolean(
+                          uploadControllersRef.current.get(item.localId)?.pause
+                        );
 
                         return (
                           <tr key={item.localId} className="align-top">
@@ -1797,26 +2288,30 @@ export function AdminBulkUploadPage() {
                                     className={
                                       item.status === 'succeeded'
                                         ? 'text-emerald-300'
-                                        : item.status === 'paused'
+                                        : item.status === 'preview_attached'
                                           ? 'text-amber-300'
-                                          : item.status === 'failed' || item.status === 'cancelled'
-                                            ? 'text-[#FCA5A5]'
-                                            : item.status === 'uploading'
-                                              ? 'text-white'
-                                              : 'text-[#A1A1AA]'
+                                          : item.status === 'paused'
+                                            ? 'text-amber-300'
+                                            : item.status === 'failed' || item.status === 'cancelled'
+                                              ? 'text-[#FCA5A5]'
+                                              : item.status === 'uploading'
+                                                ? 'text-white'
+                                                : 'text-[#A1A1AA]'
                                     }
                                   >
                                     {item.status === 'uploading'
-                                      ? `Uploading ${item.progress}%`
+                                      ? `Processing ${item.progress}%`
                                       : item.status === 'paused'
                                         ? `Paused (${item.progress}%)`
-                                        : item.status === 'succeeded'
-                                          ? 'Uploaded & Saved'
-                                          : item.status === 'cancelled'
-                                            ? 'Cancelled'
-                                            : item.status === 'failed'
-                                              ? 'Failed'
-                                              : 'Ready'}
+                                        : item.status === 'preview_attached'
+                                          ? 'Temporary Local Preview'
+                                          : item.status === 'succeeded'
+                                            ? 'Uploaded & Saved'
+                                            : item.status === 'cancelled'
+                                              ? 'Cancelled'
+                                              : item.status === 'failed'
+                                                ? 'Failed'
+                                                : 'Ready'}
                                   </span>
                                   {(item.status === 'uploading' || item.status === 'paused') && (
                                     <span className="text-[#A1A1AA]">
@@ -1830,17 +2325,27 @@ export function AdminBulkUploadPage() {
                                     className={`h-full transition-all duration-150 ${
                                       item.status === 'succeeded'
                                         ? 'bg-emerald-500'
-                                        : item.status === 'paused'
+                                        : item.status === 'preview_attached' ||
+                                            item.status === 'paused'
                                           ? 'bg-amber-400'
                                           : 'bg-[#E50914]'
                                     }`}
                                     style={{
                                       width: `${
-                                        item.status === 'succeeded' ? 100 : item.progress
+                                        item.status === 'succeeded' ||
+                                        item.status === 'preview_attached'
+                                          ? 100
+                                          : item.progress
                                       }%`,
                                     }}
                                   />
                                 </div>
+
+                                {item.status === 'preview_attached' && (
+                                  <p className="text-[10px] text-amber-200/90 leading-snug">
+                                    Browser preview only (not permanently uploaded)
+                                  </p>
+                                )}
 
                                 {item.error && (
                                   <p className="text-[10px] text-[#FCA5A5] leading-snug">
@@ -1852,6 +2357,31 @@ export function AdminBulkUploadPage() {
 
                             <td className="px-3 py-3 text-right">
                               <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setActivePreviewTarget({
+                                      kind: 'queue_file',
+                                      localId: item.localId,
+                                      file: item.file,
+                                      fileName: item.file.name,
+                                      fileSizeBytes: item.file.size,
+                                      contentType: item.contentType,
+                                      episodeLabel: formatCode(
+                                        item.seasonNumber,
+                                        item.episodeNumber
+                                      ),
+                                      episodeTitle:
+                                        item.episodeTitle.trim() ||
+                                        `Episode ${item.episodeNumber}`,
+                                    })
+                                  }
+                                  title="Preview local video in HTML5 player (temporary)"
+                                  className="inline-flex h-7 items-center gap-1 rounded border border-[#303030] bg-[#080808] px-2 text-[10px] font-medium text-white hover:border-[#E50914] cursor-pointer"
+                                >
+                                  <Eye className="h-3 w-3 text-[#E50914]" />
+                                  <span>Preview</span>
+                                </button>
                                 {item.status === 'uploading' && canPauseResume && (
                                   <button
                                     type="button"
@@ -1899,7 +2429,7 @@ export function AdminBulkUploadPage() {
                                           : Promise.resolve(),
                                       ]);
                                     }}
-                                    title="Retry upload"
+                                    title="Retry"
                                     className="inline-flex h-7 items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2 text-[10px] font-medium text-amber-200 hover:bg-amber-500/25 cursor-pointer"
                                   >
                                     <RotateCcw className="h-3 w-3" />
@@ -1923,6 +2453,178 @@ export function AdminBulkUploadPage() {
                       })}
                     </tbody>
                   </table>
+                </div>
+              </div>
+            )}
+
+            {/* Active Temporary Local Previews Directory (Current Browser Session Only) */}
+            {localPreviews.length > 0 && (
+              <div className="rounded-md border border-amber-500/35 bg-[#0e0c09] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="font-mono text-[10px] uppercase tracking-wider text-amber-300">
+                      Temporary Local Video Previews ({localPreviews.length}) · Current Session Only
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-[#A1A1AA]">
+                      These local MP4/WebM files are loaded via temporary browser Object URLs for
+                      testing inside the Admin previewer and Watch page. They are NOT permanently
+                      uploaded and are automatically revoked on remove or page reload.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      localPreviewStorageService.revokeAll();
+                      setActivePreviewTarget((prev) =>
+                        prev?.kind === 'attached_preview' ? null : prev
+                      );
+                    }}
+                    className="inline-flex h-8 items-center gap-1.5 rounded border border-[#E50914]/50 bg-[#E50914]/15 px-3 text-[11px] font-medium text-[#FCA5A5] hover:bg-[#E50914] hover:text-white cursor-pointer"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    <span>Revoke All Previews</span>
+                  </button>
+                </div>
+
+                <div className="divide-y divide-[#1f1c16] rounded border border-[#26221b] bg-[#0a0907]">
+                  {localPreviews.map((rec) => {
+                    const isEditingThis = editingPreviewKey === rec.key;
+                    return (
+                      <div key={rec.key} className="p-3 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold text-white truncate">
+                              <span className="font-mono text-amber-300 mr-2">
+                                {formatCode(rec.seasonNumber, rec.episodeNumber)}
+                              </span>
+                              {rec.episodeTitle}
+                            </p>
+                            <p className="mt-0.5 font-mono text-[10px] text-[#A1A1AA] truncate">
+                              Anime #{rec.animeId} ({rec.animeTitle}) · {rec.originalFilename} ·{' '}
+                              {formatBytes(rec.fileSizeBytes)} · Temporary Preview Only
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setActivePreviewTarget({ kind: 'attached_preview', record: rec })
+                              }
+                              className="inline-flex h-7 items-center gap-1 rounded border border-[#303030] bg-[#111111] px-2.5 text-[10px] font-medium text-white hover:border-[#E50914] cursor-pointer"
+                            >
+                              <Eye className="h-3 w-3 text-[#E50914]" />
+                              <span>Preview</span>
+                            </button>
+                            <Link
+                              to={`/watch/${rec.animeId}?ep=${rec.episodeNumber}`}
+                              className="inline-flex h-7 items-center gap-1 rounded border border-[#E50914]/50 bg-[#E50914]/15 px-2.5 text-[10px] font-medium text-white hover:bg-[#E50914]"
+                            >
+                              <Play className="h-3 w-3" />
+                              <span>Test on Watch Page</span>
+                            </Link>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isEditingThis) {
+                                  setEditingPreviewKey(null);
+                                } else {
+                                  setEditingPreviewKey(rec.key);
+                                  setPreviewEditDraft({
+                                    seasonNumber: rec.seasonNumber,
+                                    episodeNumber: rec.episodeNumber,
+                                    episodeTitle: rec.episodeTitle,
+                                  });
+                                }
+                              }}
+                              aria-label={`Edit preview ${rec.key}`}
+                              className="inline-flex h-7 w-7 items-center justify-center rounded border border-[#252525] bg-[#111111] text-[#A1A1AA] hover:border-[#E50914] hover:text-white cursor-pointer"
+                            >
+                              <Edit3 className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveLocalPreview(rec.key)}
+                              aria-label={`Remove and revoke preview ${rec.key}`}
+                              className="inline-flex h-7 w-7 items-center justify-center rounded border border-[#252525] bg-[#111111] text-[#A1A1AA] hover:border-[#E50914] hover:text-[#E50914] cursor-pointer"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        </div>
+
+                        {isEditingThis && (
+                          <div className="grid grid-cols-1 gap-2 rounded border border-[#2a2a2a] bg-[#080808] p-2.5 sm:grid-cols-12">
+                            <div className="sm:col-span-2">
+                              <label className="block font-mono text-[10px] text-[#71717A]">
+                                Season
+                              </label>
+                              <input
+                                type="number"
+                                min={1}
+                                value={previewEditDraft.seasonNumber}
+                                onChange={(e) =>
+                                  setPreviewEditDraft((d) => ({
+                                    ...d,
+                                    seasonNumber: Math.max(1, Number(e.target.value) || 1),
+                                  }))
+                                }
+                                className="mt-1 h-8 w-full rounded border border-[#252525] bg-[#111111] px-2 font-mono text-xs text-white"
+                              />
+                            </div>
+                            <div className="sm:col-span-2">
+                              <label className="block font-mono text-[10px] text-[#71717A]">
+                                Episode
+                              </label>
+                              <input
+                                type="number"
+                                min={1}
+                                value={previewEditDraft.episodeNumber}
+                                onChange={(e) =>
+                                  setPreviewEditDraft((d) => ({
+                                    ...d,
+                                    episodeNumber: Math.max(1, Number(e.target.value) || 1),
+                                  }))
+                                }
+                                className="mt-1 h-8 w-full rounded border border-[#252525] bg-[#111111] px-2 font-mono text-xs text-white"
+                              />
+                            </div>
+                            <div className="sm:col-span-5">
+                              <label className="block font-mono text-[10px] text-[#71717A]">
+                                Title
+                              </label>
+                              <input
+                                type="text"
+                                value={previewEditDraft.episodeTitle}
+                                onChange={(e) =>
+                                  setPreviewEditDraft((d) => ({
+                                    ...d,
+                                    episodeTitle: e.target.value,
+                                  }))
+                                }
+                                className="mt-1 h-8 w-full rounded border border-[#252525] bg-[#111111] px-2.5 text-xs text-white"
+                              />
+                            </div>
+                            <div className="sm:col-span-3 flex items-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleSaveLocalPreviewEdit(rec.key)}
+                                className="h-8 flex-1 rounded bg-[#E50914] px-2.5 text-xs font-semibold text-white hover:bg-[#B20710] cursor-pointer"
+                              >
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingPreviewKey(null)}
+                                className="h-8 rounded border border-[#252525] bg-[#111111] px-2.5 text-xs text-[#A1A1AA] hover:text-white cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}

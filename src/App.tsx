@@ -15,6 +15,7 @@ import { CharacterDetailsPage } from './pages/CharacterDetailsPage';
 import { CharactersPage } from './pages/CharactersPage';
 import { CommunityPage } from './pages/CommunityPage';
 import { DiscoverPage } from './pages/DiscoverPage';
+import { GoogleDrivePage } from './pages/GoogleDrivePage';
 import { HomePage } from './pages/HomePage';
 import { LoginPage } from './pages/LoginPage';
 import { ProfilePage } from './pages/ProfilePage';
@@ -83,6 +84,7 @@ export default function App() {
                   <Route path="/profile/:username" element={<ProfilePage />} />
                   <Route path="/login" element={<LoginPage />} />
                   <Route path="/register" element={<RegisterPage />} />
+                  <Route path="/drive" element={<GoogleDrivePage />} />
                   <Route path="/ai" element={<AnimeAIPage />} />
                   <Route path="/about" element={<AboutPage />} />
                   <Route path="*" element={<Navigate to="/" replace />} />

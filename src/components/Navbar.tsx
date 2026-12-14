@@ -12,6 +12,7 @@ const NAV_LINKS = [
   { to: '/discover', label: 'Discover' },
   { to: '/characters', label: 'Characters' },
   { to: '/watchlist', label: 'My Watchlist' },
+  { to: '/drive', label: 'Google Drive' },
   { to: '/community', label: 'Community' },
   { to: '/ai', label: 'Anime AI' },
 ];

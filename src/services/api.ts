@@ -10,6 +10,7 @@ import type {
   CommunityPost,
   CsvValidationPayload,
   EpisodePlaybackAccessResponse,
+  FirebaseStorageAvailability,
   ManagedSourceType,
   PermissionStatus,
   UserProfile,
@@ -305,6 +306,11 @@ export const api = {
     return apiRequest<{ episodes: AnimeEpisodeRecord[] }>(`/api/admin/episodes${suffix}`);
   },
 
+  getFirebaseStorageStatus: (forceRefresh = false) =>
+    apiRequest<{ firebaseStorage: FirebaseStorageAvailability }>(
+      `/api/admin/episodes/storage-status${forceRefresh ? '?refresh=1' : ''}`
+    ),
+
   registerAdminFirebaseEpisodeUpload: (payload: {
     animeId: number;
     animeTitle?: string;
@@ -456,6 +462,20 @@ export const api = {
     }>('/api/admin/episodes/import-csv/commit', {
       method: 'POST',
       body: JSON.stringify({ csv, overwrite }),
+    }),
+
+  saveAdminEpisodeMetadata: (payload: {
+    animeId: number;
+    animeTitle?: string;
+    poster?: string;
+    seasonNumber: number;
+    episodeNumber: number;
+    episodeTitle: string;
+    overwrite?: boolean;
+  }) =>
+    apiRequest<{ episode: AnimeEpisodeRecord; notice: string }>('/api/admin/episodes/metadata', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   updateAdminEpisode: (

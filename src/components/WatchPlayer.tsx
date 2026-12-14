@@ -37,6 +37,9 @@ export type ActivePlayerMode =
       badge: string;
       region?: string;
       sourceType: WatchSourceType;
+      isTemporaryLocalPreview?: boolean;
+      storageTier?: 'permanent_firebase' | 'permanent_server' | 'temporary_local';
+      accessExpiresAt?: string;
     }
   | {
       kind: 'authorized_embed';
@@ -508,7 +511,15 @@ export function WatchPlayer({
           }`}
         >
           <div className="flex items-center gap-2 text-xs min-w-0">
-            <span className="inline-flex items-center gap-1.5 rounded bg-[#E50914] px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-white shrink-0">
+            <span
+              className={`inline-flex items-center gap-1.5 rounded px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider shrink-0 ${
+                mode.isTemporaryLocalPreview || mode.storageTier === 'temporary_local'
+                  ? 'border border-amber-400/60 bg-amber-500/20 text-amber-200'
+                  : mode.storageTier === 'permanent_firebase'
+                    ? 'border border-emerald-400/60 bg-emerald-500/20 text-emerald-200'
+                    : 'bg-[#E50914] text-white'
+              }`}
+            >
               <ShieldCheck className="h-3 w-3" />
               {mode.badge}
             </span>
@@ -518,6 +529,11 @@ export function WatchPlayer({
           </div>
           <span className="hidden sm:inline font-mono text-[11px] text-[#A1A1AA] shrink-0">
             {mode.label}
+            {mode.isTemporaryLocalPreview || mode.storageTier === 'temporary_local'
+              ? ' · Temporary Dev Fallback (Not Uploaded)'
+              : mode.storageTier === 'permanent_firebase'
+                ? ' · Permanent Cloud Storage · Authorized Access'
+                : ''}
             {mode.streamFormat === 'hls' ? ' · HLS' : ''}
             {mode.region ? ` · ${mode.region}` : ''}
           </span>
@@ -956,11 +972,11 @@ export function WatchPlayer({
         <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
           {canManageSources && (
             <Link
-              to={`/admin/streaming?animeId=${animeId}&ep=${episode.number}`}
+              to={`/admin/streaming/bulk?animeId=${animeId}`}
               className="inline-flex h-10 items-center gap-2 rounded-md bg-[#E50914] px-4 text-xs font-semibold text-white hover:bg-[#B20710] transition-colors"
             >
               <Upload className="h-4 w-4" />
-              <span>Upload or Attach Ep {episode.number} Video</span>
+              <span>Manage or Preview Ep {episode.number} Video</span>
             </Link>
           )}
 

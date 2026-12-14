@@ -172,8 +172,11 @@ export function syncFirebaseUser(
         }
       }
 
-      const nextRole =
-        email === ADMIN_EMAIL ? 'admin' : String(byUid.role || 'user');
+      const tokenHasAdminClaim =
+        decoded.admin === true ||
+        decoded.role === 'admin' ||
+        (email === ADMIN_EMAIL && decoded.email_verified !== false);
+      const nextRole = tokenHasAdminClaim ? 'admin' : String(byUid.role || 'user');
 
       if (
         nextUsername !== byUid.username ||
@@ -249,7 +252,11 @@ export function syncFirebaseUser(
     }
 
     const finalDisplay = requestedDisplay || decodedName || finalUsername;
-    const role = email === ADMIN_EMAIL ? 'admin' : 'user';
+    const tokenHasAdminClaim =
+      decoded.admin === true ||
+      decoded.role === 'admin' ||
+      (email === ADMIN_EMAIL && decoded.email_verified !== false);
+    const role = tokenHasAdminClaim ? 'admin' : 'user';
 
     const insertResult = db
       .prepare(
@@ -328,16 +335,24 @@ export function isAdminUser(user?: AuthUser | null): boolean {
   return user.role === 'admin' || user.role === 'moderator';
 }
 
+export function isVerifiedAdminRequest(req: AuthenticatedRequest): boolean {
+  // Never trust client-supplied admin flags in req.body/req.query/req.headers.
+  // Only trust server-verified Firebase ID token claims and server-side SQLite user roles.
+  if (!req.user || !req.firebaseUser) return false;
+  if (isAdminUser(req.user)) return true;
+  return req.firebaseUser.admin === true || req.firebaseUser.role === 'admin';
+}
+
 export function requireAdmin(
   req: AuthenticatedRequest,
   res: Response,
   next: NextFunction
 ): void {
-  if (!req.user) {
+  if (!req.user || !req.firebaseUser) {
     res.status(401).json({ error: 'Authentication required. Please sign in.' });
     return;
   }
-  if (!isAdminUser(req.user)) {
+  if (!isVerifiedAdminRequest(req)) {
     res.status(403).json({ error: 'Administrator privileges are required for this action.' });
     return;
   }

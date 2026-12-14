@@ -466,11 +466,31 @@ export interface AdminEpisodeDashboardMetrics {
   totalStorageBytes: number;
 }
 
+export type FirebaseStorageStatusCode =
+  | 'ready'
+  | 'bucket_not_enabled'
+  | 'iam_unconfigured'
+  | 'unconfigured'
+  | 'unreachable';
+
+export interface FirebaseStorageAvailability {
+  configured: boolean;
+  available: boolean;
+  verified: boolean;
+  projectId: string;
+  bucketName: string;
+  statusCode: FirebaseStorageStatusCode;
+  reason: string;
+  checkedAt: string;
+  requirements: string[];
+}
+
 export interface AdminEpisodeDashboardPayload {
   metrics: AdminEpisodeDashboardMetrics;
   storageInfo: {
     mode: string;
     firebaseStorageBucket: string;
+    firebaseStorage?: FirebaseStorageAvailability;
     folderTemplate: string;
     maxUploadBytes: number;
   };

@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Edit3,
   ExternalLink,
+  Eye,
   FileVideo,
   Filter,
   Layers,
@@ -19,9 +20,11 @@ import {
   X,
 } from 'lucide-react';
 import { AnimePoster } from '../components/AnimePoster';
+import { LocalVideoPreviewPlayer } from '../components/LocalVideoPreviewPlayer';
 import { useAuth } from '../context/AuthContext';
 import { getAnimePoster } from '../lib/assets';
 import { api } from '../services/api';
+import { validateVideoFileForStorage } from '../services/firebaseStorageService';
 import type {
   AdminStreamingSource,
   AvailabilityStatus,
@@ -160,6 +163,7 @@ export function AdminStreamingPage() {
     filename: string;
     sizeBytes: number;
   } | null>(null);
+  const [localPreviewFile, setLocalPreviewFile] = useState<File | null>(null);
 
   // Catalog search picker
   const [animeQuery, setAnimeQuery] = useState('');
@@ -634,15 +638,36 @@ export function AdminStreamingPage() {
                     Uploaded files are validated and streamed inside ANIMEVERSE with HTTP byte-range
                     seeking. Or paste a licensed HTTPS MP4/HLS URL below.
                   </p>
-                  <div className="mt-3 flex flex-wrap items-center gap-3">
+                  <div className="mt-3 flex flex-wrap items-center gap-2.5">
                     <label className="inline-flex h-9 items-center gap-2 rounded-md border border-[#E50914]/60 bg-[#E50914]/15 px-3.5 text-xs font-medium text-white hover:bg-[#E50914] transition-colors cursor-pointer">
                       <Upload className="h-3.5 w-3.5" />
-                      <span>{uploading ? `Uploading ${uploadProgress}%...` : 'Choose Video File'}</span>
+                      <span>{uploading ? `Uploading ${uploadProgress}%...` : 'Upload to Server'}</span>
                       <input
                         type="file"
                         accept=".mp4,.webm,.ogg,.m4v,.mov,video/mp4,video/webm,video/ogg,video/quicktime"
                         disabled={uploading}
                         onChange={handleVideoFileUpload}
+                        className="sr-only"
+                      />
+                    </label>
+                    <label className="inline-flex h-9 items-center gap-2 rounded-md border border-[#303030] bg-[#111111] px-3.5 text-xs font-medium text-[#D4D4D8] hover:border-[#E50914] hover:text-white transition-colors cursor-pointer">
+                      <Eye className="h-3.5 w-3.5 text-[#E50914]" />
+                      <span>Local Preview (Temporary)</span>
+                      <input
+                        type="file"
+                        accept=".mp4,.webm,video/mp4,video/webm"
+                        onChange={(e) => {
+                          const picked = e.target.files?.[0];
+                          e.target.value = '';
+                          if (!picked) return;
+                          const check = validateVideoFileForStorage(picked);
+                          if (!check.ok) {
+                            setFormError(check.error);
+                            return;
+                          }
+                          setFormError(null);
+                          setLocalPreviewFile(picked);
+                        }}
                         className="sr-only"
                       />
                     </label>
@@ -652,6 +677,23 @@ export function AdminStreamingPage() {
                       </span>
                     )}
                   </div>
+                  {localPreviewFile && (
+                    <div className="mt-4">
+                      <LocalVideoPreviewPlayer
+                        file={localPreviewFile}
+                        fileName={localPreviewFile.name}
+                        fileSizeBytes={localPreviewFile.size}
+                        contentType={localPreviewFile.type || 'video/mp4'}
+                        episodeLabel={
+                          form.episodeNumber && form.episodeNumber !== '0'
+                            ? `Episode ${form.episodeNumber}`
+                            : undefined
+                        }
+                        episodeTitle={form.animeTitle || undefined}
+                        onClose={() => setLocalPreviewFile(null)}
+                      />
+                    </div>
+                  )}
                   {uploading && (
                     <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-[#1f1f1f]">
                       <div

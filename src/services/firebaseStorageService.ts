@@ -5,7 +5,8 @@ import {
   type UploadTask,
   type UploadTaskSnapshot,
 } from 'firebase/storage';
-import { firebaseStorageBucket, storage } from '../lib/firebase';
+import { auth, firebaseStorageBucket, storage } from '../lib/firebase';
+import type { PermissionStatus } from '../types/anime';
 
 export const MAX_FIREBASE_VIDEO_BYTES = 250 * 1024 * 1024; // 250 MB
 
@@ -32,7 +33,7 @@ export interface InvalidVideoFile {
 export type VideoFileValidationResult = ValidatedVideoFile | InvalidVideoFile;
 
 /**
- * Validates an episode video file for the first release of Firebase Cloud Storage uploads:
+ * Validates an episode video file for permanent Firebase Cloud Storage uploads:
  * strictly MP4 or WebM, non-empty, and <= 250 MB.
  */
 export function validateVideoFileForStorage(file: File): VideoFileValidationResult {
@@ -113,27 +114,32 @@ export function mapFirebaseStorageError(err: unknown): string {
 
   switch (code) {
     case 'storage/unauthorized':
-      return 'Firebase Storage denied this upload. Confirm you are signed in as an admin and that storage.rules have been deployed to Firebase Storage.';
+      return 'Firebase Storage denied this upload. Confirm you are signed in as a verified administrator and that restrictive storage.rules have been deployed.';
     case 'storage/canceled':
-      return 'Upload cancelled by admin.';
+      return 'Upload cancelled by administrator.';
     case 'storage/bucket-not-found':
     case 'storage/project-not-found':
-      return `Firebase Cloud Storage bucket "${firebaseStorageBucket || 'unconfigured'}" was not found. Enable Cloud Storage in the Firebase Console first.`;
+    case 'storage/bucket-not-enabled':
+      return `Firebase Cloud Storage bucket "${firebaseStorageBucket || 'unconfigured'}" is not enabled yet. Enable Cloud Storage for project knitted-insight-mq6d2 before uploading permanent videos.`;
     case 'storage/quota-exceeded':
       return 'Firebase Cloud Storage quota has been exceeded for this project.';
     case 'storage/unauthenticated':
       return 'Authentication expired. Please sign in again and retry the upload.';
     case 'storage/retry-limit-exceeded':
-      return 'Upload timed out after multiple retries. Check your network connection or Firebase Storage CORS settings and retry.';
+      return 'Network interruption: upload timed out after retries. Check your connection or Firebase Storage CORS settings and click Retry.';
     case 'storage/invalid-checksum':
-      return 'File checksum mismatch during transfer. Please retry the upload.';
+      return 'File checksum mismatch during transfer (interrupted upload). Please retry the upload.';
+    case 'storage/cannot-slice-blob':
+      return 'The local video file changed or became unreadable during upload. Re-select the file and retry.';
+    case 'storage/server-file-wrong-size':
+      return 'Transferred file size did not match the source video. Please retry the upload.';
     case 'storage/unknown':
-      return 'Firebase Storage rejected the upload request. Verify Cloud Storage is enabled and CORS is configured for this app origin.';
+      return 'Firebase Storage could not complete the request. Verify Cloud Storage is enabled, storage.rules are deployed, and CORS is configured for this app origin.';
     default:
       if (err instanceof Error && err.message) {
         return err.message;
       }
-      return 'Firebase Cloud Storage upload failed.';
+      return 'Firebase Cloud Storage upload failed due to a network or storage error. You can retry safely.';
   }
 }
 
@@ -166,13 +172,15 @@ export interface CreateResumableUploadParams {
   seasonNumber: number;
   episodeNumber: number;
   episodeTitle: string;
+  permissionStatus?: PermissionStatus;
   onStateChange?: (progress: ResumableUploadProgress) => void;
 }
 
 /**
- * Starts a resumable upload to Firebase Cloud Storage using uploadBytesResumable.
+ * Starts a resumable upload to Firebase Cloud Storage using uploadBytesResumable
+ * on the existing singleton Firebase app (never initializes Firebase twice).
  * Intentionally does NOT call getDownloadURL() so private episode media is never
- * exposed via long-lived public download tokens.
+ * exposed via public download tokens.
  */
 export function createResumableEpisodeUpload(
   params: CreateResumableUploadParams
@@ -183,9 +191,28 @@ export function createResumableEpisodeUpload(
   }
 
   if (!firebaseStorageBucket) {
-    throw new Error(
+    const err = new Error(
       'Firebase storageBucket is not configured. Check firebase-applet-config.json or VITE_FIREBASE_STORAGE_BUCKET.'
-    );
+    ) as Error & { code?: string };
+    err.code = 'storage/bucket-not-enabled';
+    throw err;
+  }
+
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    const err = new Error(
+      'You must be signed in as a verified administrator to upload episode videos to Firebase Cloud Storage.'
+    ) as Error & { code?: string };
+    err.code = 'storage/unauthenticated';
+    throw err;
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    const err = new Error(
+      'No network connection detected. Reconnect to the internet and retry the resumable upload.'
+    ) as Error & { code?: string };
+    err.code = 'storage/retry-limit-exceeded';
+    throw err;
   }
 
   const storagePath = buildEpisodeStoragePath(
@@ -200,11 +227,13 @@ export function createResumableEpisodeUpload(
     contentType: validation.contentType,
     cacheControl: 'private, max-age=0, no-transform',
     customMetadata: {
-      animeId: String(params.animeId),
-      seasonNumber: String(params.seasonNumber),
-      episodeNumber: String(params.episodeNumber),
+      uploaderUid: currentUser.uid,
+      animeId: String(Math.max(1, Math.floor(params.animeId))),
+      seasonNumber: String(Math.max(1, Math.floor(params.seasonNumber))),
+      episodeNumber: String(Math.max(1, Math.floor(params.episodeNumber))),
       episodeTitle: params.episodeTitle.trim().slice(0, 200),
       originalFilename: params.file.name.slice(0, 180),
+      permissionStatus: params.permissionStatus === 'verified' ? 'verified' : 'pending',
     },
   });
 
@@ -219,6 +248,34 @@ export function createResumableEpisodeUpload(
     });
   };
 
+  // Gracefully pause/resume active resumable transfers across transient browser network drops
+  const handleOffline = () => {
+    try {
+      task.pause();
+    } catch {
+      // Ignore if task already settled
+    }
+  };
+  const handleOnline = () => {
+    try {
+      task.resume();
+    } catch {
+      // Ignore if task already settled
+    }
+  };
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnline);
+  }
+
+  const cleanupNetworkListeners = () => {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
+    }
+  };
+
   const promise = new Promise<ResumableUploadResult>((resolve, reject) => {
     task.on(
       'state_changed',
@@ -226,6 +283,7 @@ export function createResumableEpisodeUpload(
         emitSnapshot(snapshot);
       },
       (error) => {
+        cleanupNetworkListeners();
         const mappedMessage = mapFirebaseStorageError(error);
         const wrapped = new Error(mappedMessage) as Error & { code?: string };
         wrapped.code = error.code;
@@ -238,6 +296,7 @@ export function createResumableEpisodeUpload(
         reject(wrapped);
       },
       () => {
+        cleanupNetworkListeners();
         params.onStateChange?.({
           percent: 100,
           bytesTransferred: params.file.size,
@@ -259,7 +318,10 @@ export function createResumableEpisodeUpload(
     storagePath,
     pause: () => task.pause(),
     resume: () => task.resume(),
-    cancel: () => task.cancel(),
+    cancel: () => {
+      cleanupNetworkListeners();
+      return task.cancel();
+    },
     promise,
   };
 }

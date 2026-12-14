@@ -47,7 +47,10 @@ export interface ValidatedStreamSource {
 }
 
 // Secure server-side storage for admin-uploaded owned video files
-export const VIDEO_UPLOAD_DIR = path.resolve(process.cwd(), 'uploads', 'videos');
+export const VIDEO_UPLOAD_DIR =
+  process.env.VERCEL === '1'
+    ? path.join('/tmp', 'animeverse-uploads', 'videos')
+    : path.resolve(process.cwd(), 'uploads', 'videos');
 if (!fs.existsSync(VIDEO_UPLOAD_DIR)) {
   fs.mkdirSync(VIDEO_UPLOAD_DIR, { recursive: true });
 }

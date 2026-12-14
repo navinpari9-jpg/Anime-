@@ -16,6 +16,7 @@ import {
   persistenceReady,
 } from '../lib/firebase';
 import { api } from '../services/api';
+import { clearDriveAccessToken } from '../services/googleDriveService';
 import type {
   UserProfile,
   WatchlistItem,
@@ -279,9 +280,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const logout = useCallback(async () => {
     setAuthError(null);
+    clearDriveAccessToken();
     try {
       await signOut(auth);
     } finally {
+      clearDriveAccessToken();
       setFirebaseUser(null);
       setUser(null);
       setWatchlist([]);
