@@ -1,0 +1,350 @@
+{
+  "entities": {
+    "UserPublicProfile": {
+      "title": "UserPublicProfile",
+      "description": "Public ANIMEVERSE user profile with non-PII preferences and metadata.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the profile owner."
+        },
+        "username": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 24,
+          "pattern": "^[a-zA-Z0-9_]+$",
+          "description": "Unique handle displayed on profile and community posts."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48,
+          "description": "Display name shown across ANIMEVERSE."
+        },
+        "avatarUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional HTTPS avatar image URL."
+        },
+        "bio": {
+          "type": "string",
+          "maxLength": 400,
+          "description": "Short user bio."
+        },
+        "favoriteGenres": {
+          "type": "array",
+          "description": "Up to 10 favorite anime genres."
+        },
+        "spoilerFreeAI": {
+          "type": "boolean",
+          "description": "Whether Anime AI avoids plot spoilers by default."
+        },
+        "discoverView": {
+          "type": "string",
+          "enum": ["grid", "list"],
+          "description": "Preferred catalog layout mode."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated."
+        }
+      },
+      "required": [
+        "uid",
+        "username",
+        "displayName",
+        "avatarUrl",
+        "bio",
+        "favoriteGenres",
+        "spoilerFreeAI",
+        "discoverView",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated private PII document accessible strictly to the account owner or an admin.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254,
+          "description": "Verified account email address."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["uid", "email", "createdAt", "updatedAt"]
+    },
+    "WatchlistEntry": {
+      "title": "WatchlistEntry",
+      "description": "An anime entry tracked in a user's personal cloud watchlist.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "malId": {
+          "type": "integer",
+          "description": "MyAnimeList / Jikan anime ID."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Anime display title."
+        },
+        "imageUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Poster artwork URL."
+        },
+        "episodesTotal": {
+          "type": "integer",
+          "description": "Total episode count (0 when unknown)."
+        },
+        "episodesWatched": {
+          "type": "integer",
+          "description": "Episodes watched by the user."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["watching", "completed", "plan_to_watch", "on_hold", "dropped"],
+          "description": "Current watch tracking status."
+        },
+        "score": {
+          "type": "integer",
+          "description": "User rating from 0 to 10."
+        },
+        "isFavorite": {
+          "type": "boolean",
+          "description": "Whether the anime is starred as a favorite."
+        },
+        "year": {
+          "type": "integer",
+          "description": "Release year (0 when unknown)."
+        },
+        "genres": {
+          "type": "array",
+          "description": "Up to 6 genre labels."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when entry was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when entry was last updated."
+        }
+      },
+      "required": [
+        "userId",
+        "malId",
+        "title",
+        "imageUrl",
+        "episodesTotal",
+        "episodesWatched",
+        "status",
+        "score",
+        "isFavorite",
+        "year",
+        "genres",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WatchProgressEntry": {
+      "title": "WatchProgressEntry",
+      "description": "Cloud Continue Watching playback checkpoint for a specific anime.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "malId": {
+          "type": "integer",
+          "description": "MyAnimeList / Jikan anime ID."
+        },
+        "animeTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Anime display title."
+        },
+        "posterUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Poster artwork URL."
+        },
+        "seasonLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "Season label (e.g. Season 1)."
+        },
+        "episodeNumber": {
+          "type": "integer",
+          "description": "Current episode number."
+        },
+        "episodeTitle": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Current episode title."
+        },
+        "episodesTotal": {
+          "type": "integer",
+          "description": "Total episodes in series."
+        },
+        "positionSeconds": {
+          "type": "integer",
+          "description": "Last playback position in seconds."
+        },
+        "durationSeconds": {
+          "type": "integer",
+          "description": "Episode duration in seconds."
+        },
+        "progressPercent": {
+          "type": "integer",
+          "description": "Completion percentage from 0 to 100."
+        },
+        "completed": {
+          "type": "boolean",
+          "description": "Whether the current episode was completed."
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": [
+            "owned_video",
+            "licensed_video",
+            "hls_stream",
+            "authorized_iframe",
+            "youtube_playlist",
+            "trailer",
+            "provider"
+          ],
+          "description": "Playback source classification."
+        },
+        "sourceLabel": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Display label for the playback source."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when last updated."
+        }
+      },
+      "required": [
+        "userId",
+        "malId",
+        "animeTitle",
+        "posterUrl",
+        "seasonLabel",
+        "episodeNumber",
+        "episodeTitle",
+        "episodesTotal",
+        "positionSeconds",
+        "durationSeconds",
+        "progressPercent",
+        "completed",
+        "sourceType",
+        "sourceLabel",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted RBAC document identifying ANIMEVERSE administrators.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the administrator."
+        },
+        "grantedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the admin who granted access."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin access was granted."
+        }
+      },
+      "required": ["uid", "grantedBy", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPublicProfile" },
+      "description": "Public non-PII user profiles keyed by Firebase Auth UID."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Strictly owner-only private PII subcollection (e.g. docId='info')."
+    },
+    "/users/{userId}/watchlist/{animeId}": {
+      "schema": { "$ref": "#/entities/WatchlistEntry" },
+      "description": "User-owned cloud watchlist entries keyed by MAL anime ID."
+    },
+    "/users/{userId}/watchProgress/{animeId}": {
+      "schema": { "$ref": "#/entities/WatchProgressEntry" },
+      "description": "User-owned Continue Watching playback progress keyed by MAL anime ID."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Trusted admin allowlist documents managed only by bootstrapped admins."
+    }
+  }
+}

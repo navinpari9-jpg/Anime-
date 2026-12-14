@@ -1,0 +1,443 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // PILLAR 0: Global Default-Deny Safety Net
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // PHASE 3: Hardened Global Primitives
+    // =========================================================================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'navinpari9@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() ||
+        (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function userProfileExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    // =========================================================================
+    // PILLAR 2 & 5: Standalone Validation Blueprints (Anti-Update-Gap)
+    // =========================================================================
+    function isValidStringList(arr, maxLen) {
+      return arr is list &&
+        arr.size() <= maxLen &&
+        (arr.size() == 0 || (arr[0] is string && arr[0].size() >= 1 && arr[0].size() <= 40));
+    }
+
+    function isValidUserPublicProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'username',
+          'displayName',
+          'avatarUrl',
+          'bio',
+          'favoriteGenres',
+          'spoilerFreeAI',
+          'discoverView',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'username',
+          'displayName',
+          'avatarUrl',
+          'bio',
+          'favoriteGenres',
+          'spoilerFreeAI',
+          'discoverView',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.uid is string && data.uid == userId && isValidId(data.uid) &&
+        data.username is string && data.username.size() >= 3 && data.username.size() <= 24 &&
+          data.username.matches('^[a-zA-Z0-9_]+$') &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 48 &&
+        data.avatarUrl is string && data.avatarUrl.size() <= 500 &&
+        data.bio is string && data.bio.size() <= 400 &&
+        isValidStringList(data.favoriteGenres, 10) &&
+        data.spoilerFreeAI is bool &&
+        data.discoverView is string && data.discoverView.size() <= 10 &&
+          data.discoverView in ['grid', 'list'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'createdAt', 'updatedAt']) &&
+        data.uid is string && data.uid == userId && isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWatchlistEntry(data, userId) {
+      return data.keys().hasAll([
+          'userId',
+          'malId',
+          'title',
+          'imageUrl',
+          'episodesTotal',
+          'episodesWatched',
+          'status',
+          'score',
+          'isFavorite',
+          'year',
+          'genres',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId',
+          'malId',
+          'title',
+          'imageUrl',
+          'episodesTotal',
+          'episodesWatched',
+          'status',
+          'score',
+          'isFavorite',
+          'year',
+          'genres',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.userId is string && data.userId == userId && isValidId(data.userId) &&
+        data.malId is int && data.malId >= 1 && data.malId <= 10000000 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.imageUrl is string && data.imageUrl.size() <= 500 &&
+        data.episodesTotal is int && data.episodesTotal >= 0 && data.episodesTotal <= 5000 &&
+        data.episodesWatched is int && data.episodesWatched >= 0 && data.episodesWatched <= 5000 &&
+        data.status is string && data.status.size() <= 20 &&
+          data.status in ['watching', 'completed', 'plan_to_watch', 'on_hold', 'dropped'] &&
+        data.score is int && data.score >= 0 && data.score <= 10 &&
+        data.isFavorite is bool &&
+        data.year is int && data.year >= 0 && data.year <= 2100 &&
+        isValidStringList(data.genres, 6) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWatchProgressEntry(data, userId) {
+      return data.keys().hasAll([
+          'userId',
+          'malId',
+          'animeTitle',
+          'posterUrl',
+          'seasonLabel',
+          'episodeNumber',
+          'episodeTitle',
+          'episodesTotal',
+          'positionSeconds',
+          'durationSeconds',
+          'progressPercent',
+          'completed',
+          'sourceType',
+          'sourceLabel',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId',
+          'malId',
+          'animeTitle',
+          'posterUrl',
+          'seasonLabel',
+          'episodeNumber',
+          'episodeTitle',
+          'episodesTotal',
+          'positionSeconds',
+          'durationSeconds',
+          'progressPercent',
+          'completed',
+          'sourceType',
+          'sourceLabel',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.userId is string && data.userId == userId && isValidId(data.userId) &&
+        data.malId is int && data.malId >= 1 && data.malId <= 10000000 &&
+        data.animeTitle is string && data.animeTitle.size() >= 1 && data.animeTitle.size() <= 200 &&
+        data.posterUrl is string && data.posterUrl.size() <= 500 &&
+        data.seasonLabel is string && data.seasonLabel.size() >= 1 && data.seasonLabel.size() <= 60 &&
+        data.episodeNumber is int && data.episodeNumber >= 1 && data.episodeNumber <= 5000 &&
+        data.episodeTitle is string && data.episodeTitle.size() <= 200 &&
+        data.episodesTotal is int && data.episodesTotal >= 0 && data.episodesTotal <= 5000 &&
+        data.positionSeconds is int && data.positionSeconds >= 0 && data.positionSeconds <= 86400 &&
+        data.durationSeconds is int && data.durationSeconds >= 0 && data.durationSeconds <= 86400 &&
+        data.progressPercent is int && data.progressPercent >= 0 && data.progressPercent <= 100 &&
+        data.completed is bool &&
+        data.sourceType is string && data.sourceType.size() <= 24 &&
+          data.sourceType in [
+            'owned_video',
+            'licensed_video',
+            'hls_stream',
+            'authorized_iframe',
+            'youtube_playlist',
+            'trailer',
+            'provider'
+          ] &&
+        data.sourceLabel is string && data.sourceLabel.size() <= 120 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdminRecord(data, userId) {
+      return data.keys().hasAll(['uid', 'grantedBy', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'grantedBy', 'createdAt']) &&
+        data.uid is string && data.uid == userId && isValidId(data.uid) &&
+        data.grantedBy is string && data.grantedBy == request.auth.uid && isValidId(data.grantedBy) &&
+        data.createdAt is timestamp;
+    }
+
+    // =========================================================================
+    // COLLECTION 1: /users/{userId} (Non-PII Public Profile)
+    // =========================================================================
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserPublicProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUserPublicProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'username',
+              'displayName',
+              'avatarUrl',
+              'bio',
+              'favoriteGenres',
+              'spoilerFreeAI',
+              'discoverView',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(userId) && isAdmin();
+
+      // =======================================================================
+      // SUBCOLLECTION 1A: /users/{userId}/private/{docId} (Strict PII Isolation)
+      // =======================================================================
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+        allow list: if false;
+
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          docId == 'info' &&
+          isOwner(userId) &&
+          isValidUserPrivateInfo(incoming(), userId) &&
+          incoming().email == request.auth.token.email &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          userProfileExists(userId);
+
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          docId == 'info' &&
+          isValidUserPrivateInfo(incoming(), userId) &&
+          incoming().uid == existing().uid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          userProfileExists(userId) &&
+          (
+            isAdmin() ||
+            (
+              isOwner(userId) &&
+              incoming().email == request.auth.token.email &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt'])
+            )
+          );
+
+        allow delete: if isValidId(userId) && isValidId(docId) && isAdmin();
+      }
+
+      // =======================================================================
+      // SUBCOLLECTION 1B: /users/{userId}/watchlist/{animeId}
+      // =======================================================================
+      match /watchlist/{animeId} {
+        allow get: if isValidId(userId) &&
+          isValidId(animeId) &&
+          (isOwner(userId) || isAdmin());
+
+        allow list: if isSignedIn() &&
+          isValidId(userId) &&
+          (
+            (isOwner(userId) && resource.data.userId == request.auth.uid) ||
+            isAdmin()
+          );
+
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(animeId) &&
+          isOwner(userId) &&
+          isValidWatchlistEntry(incoming(), userId) &&
+          animeId == string(incoming().malId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          userProfileExists(userId);
+
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(animeId) &&
+          isValidWatchlistEntry(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().malId == existing().malId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          userProfileExists(userId) &&
+          (
+            isAdmin() ||
+            (
+              isOwner(userId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'title',
+                'imageUrl',
+                'episodesTotal',
+                'episodesWatched',
+                'status',
+                'score',
+                'isFavorite',
+                'year',
+                'genres',
+                'updatedAt'
+              ])
+            )
+          );
+
+        allow delete: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(animeId) &&
+          (isOwner(userId) || isAdmin());
+      }
+
+      // =======================================================================
+      // SUBCOLLECTION 1C: /users/{userId}/watchProgress/{animeId}
+      // =======================================================================
+      match /watchProgress/{animeId} {
+        allow get: if isValidId(userId) &&
+          isValidId(animeId) &&
+          (isOwner(userId) || isAdmin());
+
+        allow list: if isSignedIn() &&
+          isValidId(userId) &&
+          (
+            (isOwner(userId) && resource.data.userId == request.auth.uid) ||
+            isAdmin()
+          );
+
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(animeId) &&
+          isOwner(userId) &&
+          isValidWatchProgressEntry(incoming(), userId) &&
+          animeId == string(incoming().malId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          userProfileExists(userId);
+
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(animeId) &&
+          isValidWatchProgressEntry(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().malId == existing().malId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          userProfileExists(userId) &&
+          (
+            isAdmin() ||
+            (
+              isOwner(userId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'animeTitle',
+                'posterUrl',
+                'seasonLabel',
+                'episodeNumber',
+                'episodeTitle',
+                'episodesTotal',
+                'positionSeconds',
+                'durationSeconds',
+                'progressPercent',
+                'completed',
+                'sourceType',
+                'sourceLabel',
+                'updatedAt'
+              ])
+            )
+          );
+
+        allow delete: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(animeId) &&
+          (isOwner(userId) || isAdmin());
+      }
+    }
+
+    // =========================================================================
+    // COLLECTION 2: /admins/{userId} (Trusted RBAC Allowlist)
+    // =========================================================================
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isBootstrappedAdmin() &&
+        isValidId(userId) &&
+        isValidAdminRecord(incoming(), userId) &&
+        incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if isBootstrappedAdmin() && isValidId(userId);
+    }
+  }
+}

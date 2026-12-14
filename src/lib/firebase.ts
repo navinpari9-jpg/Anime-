@@ -6,6 +6,12 @@ import {
   setPersistence,
   type Auth,
 } from 'firebase/auth';
+import {
+  doc,
+  getDocFromServer,
+  getFirestore,
+  type Firestore,
+} from 'firebase/firestore';
 import { getStorage, type FirebaseStorage } from 'firebase/storage';
 import appletFirebaseConfig from '../../firebase-applet-config.json';
 
@@ -20,6 +26,7 @@ const firebaseConfig: FirebaseOptions = {
 
 export const firebaseProjectId: string = firebaseConfig.projectId || '';
 export const firebaseStorageBucket: string = firebaseConfig.storageBucket || '';
+export const firestoreDatabaseId: string = appletFirebaseConfig.firestoreDatabaseId || '';
 
 export const isFirebaseConfigured = Boolean(
   firebaseConfig.apiKey &&
@@ -30,9 +37,26 @@ export const isFirebaseConfigured = Boolean(
 
 export const firebaseApp = getApps().length ? getApp() : initializeApp(firebaseConfig);
 export const auth: Auth = getAuth(firebaseApp);
+export const firestoreDb: Firestore = firestoreDatabaseId
+  ? getFirestore(firebaseApp, firestoreDatabaseId)
+  : getFirestore(firebaseApp);
+export const db: Firestore = firestoreDb;
 export const storage: FirebaseStorage = firebaseStorageBucket
   ? getStorage(firebaseApp, `gs://${firebaseStorageBucket}`)
   : getStorage(firebaseApp);
+
+// Startup Firestore connection validation (catches offline/misconfigured Firestore early)
+async function testConnection(): Promise<void> {
+  if (typeof window === 'undefined' || !isFirebaseConfigured) return;
+  try {
+    await getDocFromServer(doc(firestoreDb, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+    }
+  }
+}
+void testConnection();
 
 // Enforce persistent browser sessions across reloads and restarts (no passwords stored in localStorage)
 export const persistenceReady: Promise<void> = setPersistence(

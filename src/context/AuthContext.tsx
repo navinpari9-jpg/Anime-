@@ -16,6 +16,16 @@ import {
   persistenceReady,
 } from '../lib/firebase';
 import { api } from '../services/api';
+import {
+  canSyncFirestoreForUser,
+  deleteFirestoreWatchlistItem,
+  deleteFirestoreWatchProgress,
+  ensureFirestoreUserProfile,
+  loadFirestoreWatchlist,
+  loadFirestoreWatchProgress,
+  upsertFirestoreWatchlistItem,
+  upsertFirestoreWatchProgress,
+} from '../services/firestoreService';
 import { clearDriveAccessToken } from '../services/googleDriveService';
 import type {
   UserProfile,
@@ -99,14 +109,35 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const syncSeqRef = useRef(0);
 
   const refreshWatchlist = useCallback(async () => {
-    if (!auth.currentUser) {
+    const currentFbUser = auth.currentUser;
+    if (!currentFbUser) {
       setWatchlist([]);
       return;
     }
     setWatchlistLoading(true);
     try {
-      const res = await api.getWatchlist();
-      setWatchlist(Array.isArray(res.items) ? res.items : []);
+      const [apiItems, cloudItems] = await Promise.all([
+        api
+          .getWatchlist()
+          .then((res) => (Array.isArray(res.items) ? res.items : []))
+          .catch(() => [] as WatchlistItem[]),
+        canSyncFirestoreForUser(currentFbUser)
+          ? loadFirestoreWatchlist(currentFbUser.uid).catch(() => [] as WatchlistItem[])
+          : Promise.resolve([] as WatchlistItem[]),
+      ]);
+
+      // Merge cloud Firestore entries (cross-device source of truth) with API entries by mal_id
+      const merged = new Map<number, WatchlistItem>();
+      for (const item of apiItems) merged.set(item.mal_id, item);
+      for (const item of cloudItems) {
+        const existing = merged.get(item.mal_id);
+        if (!existing || item.updated_at >= existing.updated_at) {
+          merged.set(item.mal_id, item);
+        }
+      }
+      setWatchlist(
+        Array.from(merged.values()).sort((a, b) => b.updated_at.localeCompare(a.updated_at))
+      );
     } catch {
       setWatchlist([]);
     } finally {
@@ -115,14 +146,36 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const refreshContinueWatching = useCallback(async () => {
-    if (!auth.currentUser) {
+    const currentFbUser = auth.currentUser;
+    if (!currentFbUser) {
       setContinueWatching([]);
       return;
     }
     setContinueWatchingLoading(true);
     try {
-      const res = await api.getContinueWatching();
-      setContinueWatching(Array.isArray(res.items) ? res.items : []);
+      const [apiItems, cloudItems] = await Promise.all([
+        api
+          .getContinueWatching()
+          .then((res) => (Array.isArray(res.items) ? res.items : []))
+          .catch(() => [] as WatchProgressItem[]),
+        canSyncFirestoreForUser(currentFbUser)
+          ? loadFirestoreWatchProgress(currentFbUser.uid).catch(() => [] as WatchProgressItem[])
+          : Promise.resolve([] as WatchProgressItem[]),
+      ]);
+
+      const merged = new Map<number, WatchProgressItem>();
+      for (const item of apiItems) merged.set(item.mal_id, item);
+      for (const item of cloudItems) {
+        const existing = merged.get(item.mal_id);
+        if (!existing || item.last_watched_at >= existing.last_watched_at) {
+          merged.set(item.mal_id, item);
+        }
+      }
+      setContinueWatching(
+        Array.from(merged.values()).sort((a, b) =>
+          b.last_watched_at.localeCompare(a.last_watched_at)
+        )
+      );
     } catch {
       setContinueWatching([]);
     } finally {
@@ -162,6 +215,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           const res = await api.syncAuthProfile({}, token);
           if (!active || seq !== syncSeqRef.current) return;
           setUser(res.user);
+          if (canSyncFirestoreForUser(fbUser)) {
+            await ensureFirestoreUserProfile(fbUser, res.user).catch(() => {});
+          }
           await Promise.all([refreshWatchlist(), refreshContinueWatching()]);
         } catch (err) {
           if (!active || seq !== syncSeqRef.current) return;
@@ -270,6 +326,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setFirebaseUser(cred.user);
       setUser(res.user);
       setLoading(false);
+      if (canSyncFirestoreForUser(cred.user)) {
+        await ensureFirestoreUserProfile(cred.user, res.user).catch(() => {});
+      }
       await Promise.all([refreshWatchlist(), refreshContinueWatching()]);
     } catch (err) {
       const message = mapFirebaseAuthError(err);
@@ -302,6 +361,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
       );
     }
+    if (canSyncFirestoreForUser(auth.currentUser)) {
+      ensureFirestoreUserProfile(auth.currentUser, res.user).catch(() => {});
+    }
     return res.user;
   }, []);
 
@@ -325,6 +387,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
         return [res.item, ...prev];
       });
+      if (canSyncFirestoreForUser(auth.currentUser)) {
+        upsertFirestoreWatchlistItem(auth.currentUser.uid, res.item).catch(() => {});
+      }
       return res.item;
     },
     []
@@ -333,6 +398,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const removeFromWatchlist = useCallback(async (malId: number) => {
     await api.removeWatchlist(malId);
     setWatchlist((prev) => prev.filter((i) => i.mal_id !== malId));
+    if (canSyncFirestoreForUser(auth.currentUser)) {
+      deleteFirestoreWatchlistItem(auth.currentUser.uid, malId).catch(() => {});
+    }
   }, []);
 
   const saveWatchProgress = useCallback(
@@ -342,6 +410,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         const filtered = prev.filter((i) => i.mal_id !== res.item.mal_id);
         return [res.item, ...filtered];
       });
+      if (canSyncFirestoreForUser(auth.currentUser)) {
+        upsertFirestoreWatchProgress(auth.currentUser.uid, res.item).catch(() => {});
+      }
       if (payload.sync_watchlist !== false) {
         refreshWatchlist().catch(() => {
           // Non-fatal background sync
@@ -355,6 +426,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const removeContinueWatching = useCallback(async (malId: number) => {
     await api.removeContinueWatching(malId);
     setContinueWatching((prev) => prev.filter((i) => i.mal_id !== malId));
+    if (canSyncFirestoreForUser(auth.currentUser)) {
+      deleteFirestoreWatchProgress(auth.currentUser.uid, malId).catch(() => {});
+    }
   }, []);
 
   return (
